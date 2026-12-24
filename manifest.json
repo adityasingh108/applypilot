@@ -1,0 +1,72 @@
+{
+  "manifest_version": 3,
+  "name": "ApplyPilot — AI Job Application Copilot",
+  "version": "1.0.0",
+  "description": "AI job-application copilot: tailor your resume to any job description, check your ATS score, auto-fill application forms (never submits for you) and export to PDF or Word.",
+  "minimum_chrome_version": "111",
+
+  "icons": {
+    "16": "assets/icon16.png",
+    "48": "assets/icon48.png",
+    "128": "assets/icon128.png"
+  },
+
+  "action": {
+    "default_popup": "ui/popup.html",
+    "default_title": "ApplyPilot — AI Job Application Copilot",
+    "default_icon": {
+      "16": "assets/icon16.png",
+      "48": "assets/icon48.png",
+      "128": "assets/icon128.png"
+    }
+  },
+
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting",
+    "downloads",
+    "tabs"
+  ],
+
+  "host_permissions": [
+    "<all_urls>"
+  ],
+
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "exclude_globs": ["*://chrome.google.com/*"],
+      "js": ["content/job-detector.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content/auto-fill.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+
+  "web_accessible_resources": [
+    {
+      "resources": ["content/content.css"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ],
+
+  "commands": {
+    "analyze-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+A"
+      },
+      "description": "Analyze this page for a job description"
+    }
+  }
+}

@@ -1,0 +1,448 @@
+/* ============================================================================
+   CONTRACT ADDITIONS (UI→SW messages implemented by this UI):
+   IMPORT_RESUME_TEXT, EXPORT_DOCX, EXPORT_PDF, GET_DIFF, AI_TEST, PROJECTION
+
+   Shapes used by this UI (the SW agent is being told to implement these):
+     {type:"IMPORT_RESUME_TEXT", text}        -> resp {ok, profile}   (heuristic
+        parse happens in core via SW; UI shows confirm before overwriting)
+     {type:"EXPORT_DOCX", sessionId?}         -> resp {ok}            (sessionId
+        optional: with it the tailored resume is exported, else current profile)
+     {type:"EXPORT_PDF", sessionId?}          -> resp {ok}            (same rule)
+     {type:"GET_DIFF", sessionId}             -> resp {diff:[{kind:'same'|'changed'|'added',
+                                                  original?, tailored?, text?}]}
+     {type:"AI_TEST"}                         -> resp {ok, message?}  (checks the
+        optional AI endpoint/key/model from settings)
+     {type:"PROJECTION", issueIds:[...]}      -> resp {score}         (projected
+        ATS score if the listed issues are fixed)
+
+   Everything else is exactly the v1 message API from EXTENSION_CONTRACT.md.
+   ============================================================================ */
+
+import { renderDashboard } from './dashboard.js';
+import { renderResumeTab } from './resume-tab.js';
+import { renderTailorTab } from './tailor-tab.js';
+import { renderAtsTab } from './ats-tab.js';
+import { renderJobsTab } from './jobs-tab.js';
+import { renderTrackerTab } from './tracker-tab.js';
+import { renderBuilderTab } from './builder-tab.js';
+import { renderSettingsTab } from './settings-tab.js';
+
+/* ------------------------------------------------------------------ */
+/* Constants                                                           */
+/* ------------------------------------------------------------------ */
+
+const DEFAULT_SETTINGS = {
+  aiEndpoint: '',
+  aiKey: '',
+  aiModel: '',
+  autoFillEnabled: true,
+  defaultTemplate: 'clean',
+  quotaLimit: 3,
+};
+
+const TABS = [
+  {
+    id: 'dashboard',
+    label: 'Dashboard',
+    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>',
+    render: renderDashboard,
+  },
+  {
+    id: 'resume',
+    label: 'Resume',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6"/><line x1="9" y1="13" x2="16" y2="13"/><line x1="9" y1="17" x2="16" y2="17"/></svg>',
+    render: renderResumeTab,
+  },
+  {
+    id: 'tailor',
+    label: 'Tailor',
+    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l2 5 5 2-5 2-2 5-2-5-5-2 5-2z"/><circle cx="19" cy="17.5" r="1.6"/><circle cx="16.5" cy="20.5" r="1.1"/></svg>',
+    render: renderTailorTab,
+  },
+  {
+    id: 'ats',
+    label: 'ATS Score',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 15a8 8 0 0 1 16 0"/><line x1="12" y1="15" x2="16.5" y2="9.5"/><line x1="3" y1="19" x2="21" y2="19"/></svg>',
+    render: renderAtsTab,
+  },
+  {
+    id: 'jobs',
+    label: 'Jobs',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/><line x1="3" y1="13" x2="21" y2="13"/></svg>',
+    render: renderJobsTab,
+  },
+  {
+    id: 'tracker',
+    label: 'Tracker',
+    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="4" width="4.5" height="16" rx="1.5"/><rect x="9.8" y="4" width="4.5" height="10" rx="1.5"/><rect x="16.5" y="4" width="4.5" height="13" rx="1.5"/></svg>',
+    render: renderTrackerTab,
+  },
+  {
+    id: 'builder',
+    label: 'Builder',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="9" x2="9" y2="21"/></svg>',
+    render: renderBuilderTab,
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.4"/><line x1="4" y1="15" x2="20" y2="15"/><circle cx="15" cy="15" r="2.4"/></svg>',
+    render: renderSettingsTab,
+  },
+];
+
+/* ------------------------------------------------------------------ */
+/* Shared helpers (passed to every tab via ctx)                        */
+/* ------------------------------------------------------------------ */
+
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function uid(prefix) {
+  return (prefix || 'id') + '-' + Math.random().toString(36).slice(2, 9);
+}
+
+/**
+ * chrome.runtime.sendMessage wrapper. Always resolves or rejects with an
+ * Error — never leaves the callback hanging (checks lastError / no response /
+ * explicit {error} payload from the SW).
+ */
+function sendMessage(message) {
+  return new Promise((resolve, reject) => {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+      reject(new Error('Extension background service is not available (are you running outside Chrome?)'));
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage(message, (resp) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        if (resp == null) {
+          reject(new Error('No response from the background service worker'));
+          return;
+        }
+        if (resp.error) {
+          reject(new Error(String(resp.error)));
+          return;
+        }
+        resolve(resp);
+      });
+    } catch (e) {
+      reject(e instanceof Error ? e : new Error(String(e)));
+    }
+  });
+}
+
+let toastCounter = 0;
+
+function toast(message, kind = 'info', ms = 3500) {
+  const host = document.getElementById('toasts');
+  if (!host) return;
+  const el = document.createElement('div');
+  const id = 'toast-' + (++toastCounter);
+  el.id = id;
+  el.className = 'toast toast-' + kind;
+  const mark = kind === 'success' ? '\u2705' : kind === 'error' ? '\u26A0\uFE0F' : '\u2139\uFE0F';
+  el.innerHTML =
+    '<span>' + mark + '</span><span>' + escapeHtml(message) + '</span>' +
+    '<button class="toast-close" aria-label="Dismiss">\u00D7</button>';
+  el.querySelector('.toast-close').addEventListener('click', () => el.remove());
+  host.appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+
+function closeModal() {
+  const root = document.getElementById('modal-root');
+  if (root) root.innerHTML = '';
+}
+
+/**
+ * showModal({title, bodyHTML, actions:[{label, kind, onClick}]}) — generic
+ * modal. Every action closes the modal; onClick() runs after close.
+ */
+function showModal({ title, bodyHTML, actions = [] }) {
+  const root = document.getElementById('modal-root');
+  if (!root) return;
+  root.innerHTML = '';
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML =
+    '<div class="modal" role="dialog" aria-modal="true">' +
+    '  <h3 class="modal-title">' + escapeHtml(title || '') + '</h3>' +
+    '  <div class="modal-body">' + (bodyHTML || '') + '</div>' +
+    '  <div class="modal-actions"></div>' +
+    '</div>';
+
+  const actionsHost = backdrop.querySelector('.modal-actions');
+  if (actions.length === 0) {
+    const ok = document.createElement('button');
+    ok.className = 'btn btn-primary btn-sm';
+    ok.textContent = 'OK';
+    ok.addEventListener('click', closeModal);
+    actionsHost.appendChild(ok);
+  }
+  actions.forEach((a) => {
+    const btn = document.createElement('button');
+    btn.className = 'btn btn-sm ' + (a.kind === 'primary' ? 'btn-primary' : a.kind === 'danger' ? 'btn-danger' : 'btn-outline');
+    btn.textContent = a.label;
+    btn.addEventListener('click', () => {
+      closeModal();
+      if (typeof a.onClick === 'function') a.onClick();
+    });
+    actionsHost.appendChild(btn);
+  });
+
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeModal();
+  });
+  root.appendChild(backdrop);
+}
+
+/** Promise-based confirm dialog. Resolves true/false. */
+function confirmDialog({ title, messageHTML, confirmLabel = 'Confirm', danger = false }) {
+  return new Promise((resolve) => {
+    showModal({
+      title,
+      bodyHTML: messageHTML,
+      actions: [
+        { label: 'Cancel', kind: 'outline', onClick: () => resolve(false) },
+        {
+          label: confirmLabel,
+          kind: danger ? 'danger' : 'primary',
+          onClick: () => resolve(true),
+        },
+      ],
+    });
+  });
+}
+
+/** Busy state for a button while a promise is pending (spinner + disable). */
+function setBusy(btn, promise) {
+  if (!btn) return promise;
+  const prev = btn.innerHTML;
+  btn.classList.add('is-busy');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner ' + (btn.classList.contains('btn-primary') ? '' : 'spinner-dark') + '"></span>';
+  return Promise.resolve(promise)
+    .catch((e) => Promise.reject(e))
+    .finally(() => {
+      btn.classList.remove('is-busy');
+      btn.disabled = false;
+      btn.innerHTML = prev;
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* State + refresh                                                     */
+/* ------------------------------------------------------------------ */
+
+let state = {
+  profile: null,          // resume model or null
+  applications: [],       // [{id, sessionId, company, title, url, date, status}]
+  settings: { ...DEFAULT_SETTINGS },
+  quotaUsed: 0,
+};
+
+async function refreshState({ silent = true } = {}) {
+  try {
+    const resp = await sendMessage({ type: 'GET_STATE' });
+    state = {
+      profile: resp.profile || null,
+      applications: Array.isArray(resp.applications) ? resp.applications : [],
+      settings: { ...DEFAULT_SETTINGS, ...(resp.settings || {}) },
+      quotaUsed: Number.isFinite(resp.quotaUsed) ? resp.quotaUsed : 0,
+    };
+  } catch (e) {
+    if (!silent) toast('Could not load state: ' + e.message, 'error');
+  }
+  ctx.state = state;
+  return state;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cross-tab prefill (e.g. Dashboard "Tailor to this job" -> Tailor)   */
+/* ------------------------------------------------------------------ */
+
+let prefill = null; // { tab, ...payload } — consumed by the target tab on render
+
+/* ------------------------------------------------------------------ */
+/* Structured profile preview (used by Tailor tab results pane)        */
+/* ------------------------------------------------------------------ */
+
+function profilePreviewHtml(profile) {
+  if (!profile) return '<div class="empty"><span class="empty-emoji">\uD83D\uDCC4</span><div class="empty-title">No resume loaded</div><div class="empty-sub">Load a profile in the Resume tab first.</div></div>';
+  const e = escapeHtml;
+  const b = profile.basics || {};
+  const contact = [b.email, b.phone, b.location].filter(Boolean).map(e).join(' \u00B7 ');
+  const links = (b.links || []).map((l) => e(l.label || l.url || '')).filter(Boolean).join(' \u00B7 ');
+  let html = '<div class="preview-pane">';
+  html += '<p class="preview-name">' + e(b.name || 'Your resume') + '</p>';
+  if (contact) html += '<div class="preview-contact">' + contact + '</div>';
+  if (links) html += '<div class="preview-contact">' + links + '</div>';
+  if (profile.summary) {
+    html += '<div class="preview-sec">Summary</div><div class="preview-plain">' + e(profile.summary) + '</div>';
+  }
+  if (profile.skills && profile.skills.length) {
+    html += '<div class="preview-sec">Skills</div><div class="chips">' +
+      profile.skills.slice(0, 18).map((s) => '<span class="chip chip-plain">' + e(s) + '</span>').join('') +
+      '</div>';
+  }
+  if (profile.experience && profile.experience.length) {
+    html += '<div class="preview-sec">Experience</div>';
+    profile.experience.forEach((xp) => {
+      html += '<p class="preview-role">' + e(xp.role || '') + (xp.company ? ' \u2014 ' + e(xp.company) : '') + '</p>';
+      const meta = [xp.location, xp.start, xp.end].filter(Boolean).map(e).join(' \u00B7 ');
+      if (meta) html += '<div class="preview-meta">' + meta + '</div>';
+      if (xp.bullets && xp.bullets.length) {
+        html += '<ul class="preview-list">' + xp.bullets.map((bu) => '<li>' + e(bu.text || '') + '</li>').join('') + '</ul>';
+      }
+    });
+  }
+  if (profile.education && profile.education.length) {
+    html += '<div class="preview-sec">Education</div>';
+    profile.education.forEach((ed) => {
+      html += '<p class="preview-role">' + e(ed.school || '') + '</p>';
+      const meta = [ed.degree, ed.field, ed.start, ed.end].filter(Boolean).map(e).join(' \u00B7 ');
+      if (meta) html += '<div class="preview-meta">' + meta + '</div>';
+    });
+  }
+  if (profile.projects && profile.projects.length) {
+    html += '<div class="preview-sec">Projects</div><ul class="preview-list">' +
+      profile.projects.map((p) => '<li><b>' + e(p.name || '') + '</b> \u2014 ' + e(p.description || '') + '</li>').join('') +
+      '</ul>';
+  }
+  if (profile.certifications && profile.certifications.length) {
+    html += '<div class="preview-sec">Certifications</div><ul class="preview-list">' +
+      profile.certifications.map((c) => '<li>' + e(c.name || '') + (c.issuer ? ' \u2014 ' + e(c.issuer) : '') + (c.year ? ' (' + e(c.year) + ')' : '') + '</li>').join('') +
+      '</ul>';
+  }
+  html += '</div>';
+  return html;
+}
+
+/* ------------------------------------------------------------------ */
+/* Router                                                              */
+/* ------------------------------------------------------------------ */
+
+const ctx = {
+  sendMessage,       // (message) -> Promise (error-handled)
+  toast,              // (message, kind, ms)
+  state,              // {profile, applications, settings, quotaUsed} (refreshed in place)
+  navigate,           // (tabId) render another tab
+  refresh: refreshState,
+  showModal,
+  confirmDialog,
+  escapeHtml,
+  uid,
+  setBusy,
+  profilePreviewHtml,
+  get prefill() { return prefill; },
+  set prefill(v) { prefill = v; },
+};
+
+function renderRail(activeId) {
+  const rail = document.getElementById('rail');
+  if (!rail) return;
+  rail.innerHTML = '';
+
+  const brand = document.createElement('div');
+  brand.className = 'rail-brand';
+  brand.innerHTML = '<span class="brand-mark">\u2708</span>';
+  brand.title = 'ApplyPilot \u2014 your AI job-application copilot';
+  rail.appendChild(brand);
+
+  TABS.forEach((tab) => {
+    const btn = document.createElement('button');
+    btn.className = 'rail-btn' + (tab.id === activeId ? ' active' : '');
+    btn.dataset.tab = tab.id;
+    btn.title = tab.label;
+    btn.setAttribute('aria-label', tab.label);
+    btn.innerHTML = tab.icon + '<span class="rail-label">' + tab.label + '</span>';
+    btn.addEventListener('click', () => navigate(tab.id));
+    rail.appendChild(btn);
+  });
+}
+
+function navigate(tabId) {
+  const tab = TABS.find((t) => t.id === tabId) || TABS[0];
+  renderRail(tab.id);
+
+  const view = document.getElementById('view');
+  if (!view) return;
+  view.innerHTML = '<div class="loading-view">Loading\u2026</div>';
+  try {
+    tab.render(view, ctx);
+  } catch (e) {
+    view.innerHTML =
+      '<div class="empty"><span class="empty-emoji">\u26A0\uFE0F</span>' +
+      '<div class="empty-title">Something went wrong</div>' +
+      '<div class="empty-sub">' + escapeHtml(e.message || String(e)) + '</div>' +
+      '<button class="btn btn-outline btn-sm" id="ap-retry">Try again</button></div>';
+    const retry = view.querySelector('#ap-retry');
+    if (retry) retry.addEventListener('click', () => navigate(tab.id));
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Live auto-fill progress (relayed by the service worker)             */
+/* ------------------------------------------------------------------ */
+
+// The content script broadcasts AUTOFILL_* via chrome.runtime.sendMessage,
+// which reaches the popup directly AND is re-sent by the SW. Ignore the
+// direct content-script copies (sender.tab set) so toasts are not doubled.
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || typeof msg !== 'object' || (sender && sender.tab)) return;
+    switch (msg.type) {
+      case 'AUTOFILL_PROGRESS':
+        toast('Auto-fill ' + msg.step + '/' + msg.total + ': ' + (msg.detail || ''), 'info', 1600);
+        break;
+      case 'AUTOFILL_DONE':
+        toast('Auto-fill finished \u2014 review everything, then submit yourself.', 'success', 6000);
+        break;
+      case 'AUTOFILL_BLOCKED':
+        toast('Auto-fill stopped: ' + (msg.reason || 'unknown reason'), 'error', 5000);
+        break;
+      default:
+        break;
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Init                                                                */
+/* ------------------------------------------------------------------ */
+
+async function init() {
+  renderRail('dashboard');
+  navigate('dashboard');
+  try {
+    await refreshState({ silent: true });
+  } catch (e) {
+    toast('Could not reach the background service: ' + e.message, 'error');
+    return;
+  }
+  // Re-render the dashboard once real state has arrived (silent failure is
+  // fine outside Chrome — tabs still render with defaults and every action
+  // reports a friendly error via toast).
+  if (!chromeRuntimeAvailable()) {
+    toast('Running outside Chrome \u2014 data shown is a local preview.', 'info');
+  } else {
+    navigate('dashboard');
+  }
+}
+
+function chromeRuntimeAvailable() {
+  return typeof chrome !== 'undefined' && !!(chrome.runtime && chrome.runtime.sendMessage);
+}
+
+init();
