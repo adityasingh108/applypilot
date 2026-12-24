@@ -171,6 +171,79 @@
   }
 
   // -------------------------------------------------------------------------
+  // Apply-link extraction (v2 §3): best apply target + all matches.
+  // -------------------------------------------------------------------------
+
+  // Known ATS/apply destinations, in priority order.
+  const ATS_APPLY_RE = /myworkday|greenhouse\.io|lever\.co|smartrecruiters|workdayjobs|icims|jobvite|ashby|bamboohr|\/apply(\b|\/)/i;
+  // "Apply"-labelled controls: "Apply", "Apply now", "Apply for this job", …
+  const APPLY_LABEL_RE = /^apply(\s+(now|here|today|for this job( role)?|for this role|on (the )?(company )?website|online))?$/i;
+
+  function absoluteUrl(href) {
+    try {
+      return new URL(href, location.href).href;
+    } catch (_e) {
+      return '';
+    }
+  }
+
+  function isApplyLabelled(el) {
+    try {
+      const label = [
+        el.getAttribute && el.getAttribute('aria-label'),
+        el.getAttribute && el.getAttribute('title'),
+        el instanceof HTMLInputElement ? el.value : '',
+        el.textContent || ''
+      ].filter(Boolean).map((s) => String(s).replace(/\s+/g, ' ').trim()).join(' ');
+      return label.length > 0 && label.length <= 40 && APPLY_LABEL_RE.test(label);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  /**
+   * Priority 1: anchor hrefs pointing at known ATS/apply destinations.
+   * Priority 2: "Apply"-labelled anchors (their href) or buttons (their
+   * closest anchor's href, else their form action). null when nothing found.
+   * Returns unique absolute URLs.
+   */
+  function collectApplyLinks(doc) {
+    const ats = [];
+    const labelled = [];
+    const seen = new Set();
+    const push = (list, url) => {
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        list.push(url);
+      }
+    };
+
+    try {
+      for (const a of doc.querySelectorAll('a[href]')) {
+        const href = a.getAttribute('href') || '';
+        if (!href || /^javascript:/i.test(href) || href === '#') continue;
+        if (ATS_APPLY_RE.test(href)) push(ats, absoluteUrl(href));
+        if (isApplyLabelled(a)) push(labelled, absoluteUrl(href));
+      }
+      for (const el of doc.querySelectorAll('button, input[type=submit], input[type=button], [role=button]')) {
+        if (!isApplyLabelled(el)) continue;
+        const anchor = typeof el.closest === 'function' ? el.closest('a[href]') : null;
+        if (anchor) {
+          push(labelled, absoluteUrl(anchor.getAttribute('href') || ''));
+          continue;
+        }
+        const form = el.form || (typeof el.closest === 'function' ? el.closest('form') : null);
+        const action = form ? form.getAttribute('action') : '';
+        if (action) push(labelled, absoluteUrl(action));
+      }
+    } catch (_e) {
+      /* best effort — a broken link scan must never break detection */
+    }
+
+    return { applyUrl: ats[0] || labelled[0] || null, applyLinks: [...ats, ...labelled] };
+  }
+
+  // -------------------------------------------------------------------------
   // Generic fallback: score candidate blocks by marker density + length
   // -------------------------------------------------------------------------
 
@@ -265,7 +338,14 @@
       const hash = title + '|' + company + '|' + text.slice(0, 2000);
       if (hash === lastSentHash) return 'unchanged';
       lastSentHash = hash;
-      lastJd = { title, company, text, url: location.href, site: detectSite(url) };
+      lastJd = {
+        title,
+        company,
+        text,
+        url: location.href,
+        site: detectSite(url),
+        ...collectApplyLinks(document)
+      };
       return lastJd;
     } catch (_e) {
       return null; // never break the page
@@ -284,7 +364,9 @@
     if (jd === 'unchanged') return;
     if (jd) {
       try {
-        chrome.runtime.sendMessage({ type: 'JD_DETECTED', jd });
+        // Notification only — .catch so a momentarily unavailable SW never
+      // surfaces an unhandled rejection on the page (same as auto-fill.js).
+      chrome.runtime.sendMessage({ type: 'JD_DETECTED', jd }).catch(() => {});
       } catch (_e) { /* SW unavailable — ignore */ }
     }
   }

@@ -1,7 +1,15 @@
 /* ============================================================================
    ApplyPilot — ui/popup/dashboard.js
-   Greeting, quota widget, pipeline chips, "Analyze this page", recent
-   applications, quick actions.
+   Greeting, quota widget, pipeline chips, live "Current tab" context card
+   (v2 §4/§7: driven by GET_TAB_CONTEXT + TAB_UPDATED), recent applications,
+   quick actions.
+
+   Exports:
+     renderDashboard(container, ctx)        — full tab render
+     refreshDashboardContext(container, ctx)— lightweight hook called by
+                                              popup.js on TAB_UPDATED / focus
+                                              / GET_TAB_CONTEXT; re-renders
+                                              only the context card.
    ============================================================================ */
 
 export function renderDashboard(container, ctx) {
@@ -51,16 +59,9 @@ export function renderDashboard(container, ctx) {
     '  <div class="pipe-chip" data-goto="tracker" data-status="rejected"><div class="pipe-count c-rejected">' + counts.rejected + '</div><div class="pipe-label">Rejected</div></div>' +
     '</div>' +
 
-    /* Analyze page */
+    /* Live current-tab context card (v2) */
     '<div class="section-title">Current tab</div>' +
-    '<div class="card">' +
-    '  <div class="row">' +
-    '    <div><div class="card-title" style="margin:0">Spot a job?</div>' +
-    '    <div class="card-hint">Detects the posting on the active tab</div></div>' +
-    '    <button class="btn btn-primary btn-sm" id="dash-analyze">Analyze this page</button>' +
-    '  </div>' +
-    '  <div id="dash-analyze-result" class="mt-8"></div>' +
-    '</div>' +
+    '<div id="dash-context-host"></div>' +
 
     /* Quick actions */
     '<div class="section-title">Quick actions</div>' +
@@ -98,59 +99,136 @@ export function renderDashboard(container, ctx) {
 
   renderRecent(container, ctx, recent);
 
-  container.querySelector('#dash-analyze').addEventListener('click', async (ev) => {
-    const btn = ev.currentTarget;
-    await ctx.setBusy(btn, (async () => {
-      try {
-        const resp = await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });
-        const jd = extractJd(resp);
-        const host = container.querySelector('#dash-analyze-result');
-        if (!jd) {
-          host.innerHTML =
-            '<div class="warn-banner">\uD83D\uDD0E No job posting detected on this tab. ' +
-            'Open a job page (LinkedIn, Indeed, Naukri, Workday\u2026) and try again.</div>';
-          return;
-        }
-        let fitLine = '';
-        if (jd.text) {
+  renderContextCard(container, ctx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Live current-tab context card (v2 §7)                               */
+/* ------------------------------------------------------------------ */
+
+/** Lightweight refresh hook — popup.js calls this on TAB_UPDATED broadcasts,
+ *  panel focus and GET_TAB_CONTEXT completion while the dashboard is visible. */
+export function refreshDashboardContext(container, ctx) {
+  renderContextCard(container, ctx);
+}
+
+function renderContextCard(container, ctx) {
+  const host = container.querySelector('#dash-context-host');
+  if (!host) return;
+  const e = ctx.escapeHtml;
+  const tc = ctx.activeTab || {};
+  const job = tc.job || null;
+  const jd = (job && job.jd) || null;
+  const form = tc.form || null;
+  const hasForm = !!(form && Number(form.fieldCount) > 0);
+  const fieldCount = hasForm ? Number(form.fieldCount) : 0;
+
+  /* ---------- empty state: no job detected on this tab ---------- */
+  if (!jd || !(jd.title || jd.text || jd.company)) {
+    const hostLabel = safeHost(tc.url);
+    host.innerHTML =
+      '<div class="card">' +
+      '  <div class="card-head"><h2 class="card-title">Current tab</h2>' +
+      (hostLabel ? '<span class="tiny muted nowrap" title="' + e(tc.url) + '">' + e(hostLabel) + '</span>' : '') +
+      '  </div>' +
+      '  <div class="empty" style="padding:14px 8px">' +
+      '    <div class="empty-title">No job detected on this tab</div>' +
+      '    <div class="empty-sub">Open a job posting (LinkedIn, Indeed, Naukri, Internshala, Workday\u2026) and it will appear here.</div>' +
+      '    <button class="btn btn-outline btn-sm" id="ctx-analyze">Detect now</button>' +
+      '  </div>' +
+      '</div>';
+    const analyze = host.querySelector('#ctx-analyze');
+    if (analyze) {
+      analyze.addEventListener('click', (ev) => {
+        ctx.setBusy(ev.currentTarget, (async () => {
           try {
-            const fitResp = await ctx.sendMessage({ type: 'FIT_SCORE', jdText: jd.text });
-            if (fitResp && fitResp.fit != null) {
-              fitLine = '<div class="tiny muted mt-4">Match vs your profile: <b>' +
-                Math.round(fitResp.fit) + '%</b>' +
-                ((fitResp.gaps || []).length ? ' \u00B7 gaps: ' + e(fitResp.gaps.slice(0, 4).join(', ')) : '') +
-                '</div>';
+            await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });
+            await ctx.refreshTabContext();
+            if (!ctx.activeTab || !ctx.activeTab.job) {
+              ctx.toast('No job posting detected on this tab \u2014 open a job page and it will appear here.', 'info', 5000);
             }
-          } catch (_) { /* fit is a nice-to-have; ignore failures */ }
+          } catch (err) {
+            ctx.toast('Analyze failed: ' + err.message, 'error');
+          }
+        })());
+      });
+    }
+    return;
+  }
+
+  /* ---------- detected job (+ optional form) ---------- */
+  const site = jd.site || job.site || safeHost(jd.url || job.sourceUrl || tc.url) || 'this site';
+
+  host.innerHTML =
+    '<div class="card">' +
+    '  <div class="card-head"><h2 class="card-title">Current tab</h2>' +
+    '    <span class="badge badge-blue ctx-site">' + e(site) + '</span></div>' +
+    '  <div class="job-detect">' +
+    '    <div class="jd-title">' + e(jd.title || 'Untitled role') + '</div>' +
+    '    <div class="job-meta mt-4">' + e(jd.company || 'Unknown company') + '</div>' +
+    (hasForm
+      ? '<div class="ctx-form-line">\uD83E\uDDEA Application form detected \u2014 <b>' + fieldCount + '</b> field' +
+        (fieldCount === 1 ? '' : 's') + ' ready to auto-fill</div>'
+      : '') +
+    '    <div class="ctx-actions mt-8">' +
+    '      <button class="btn btn-primary btn-sm" id="ctx-tailor">Tailor to this job</button>' +
+    '      <button class="btn btn-outline btn-sm" id="ctx-autofill"' + (hasForm ? '' : ' disabled title="No application form detected on this tab"') + '>Auto-fill this form</button>' +
+    '      <button class="btn btn-ghost btn-sm" id="ctx-clear">Clear context</button>' +
+    '    </div>' +
+    (job.applyUrl
+      ? '<div class="ctx-url mt-8">Apply link: <a class="inline-link" href="' + e(job.applyUrl) + '" target="_blank" rel="noopener noreferrer">' + e(safeHost(job.applyUrl) || job.applyUrl) + '</a></div>'
+      : '') +
+    '  </div>' +
+    '</div>';
+
+  host.querySelector('#ctx-tailor').addEventListener('click', () => {
+    ctx.prefill = {
+      tab: 'tailor',
+      jdText: jd.text || '',
+      title: jd.title || '',
+      company: jd.company || '',
+      url: jd.url || job.sourceUrl || tc.url || '',
+    };
+    ctx.navigate('tailor');
+  });
+
+  const autofill = host.querySelector('#ctx-autofill');
+  if (autofill && !autofill.disabled) {
+    autofill.addEventListener('click', (ev) => {
+      const message = tc.sessionId
+        ? { type: 'AUTOFILL_START', sessionId: tc.sessionId }
+        : { type: 'AUTOFILL_START' };
+      // Progress / done / blocked feedback arrives via the existing
+      // AUTOFILL_* toast listener in popup.js (v1 behavior).
+      ctx.setBusy(ev.currentTarget, (async () => {
+        try {
+          const resp = await ctx.sendMessage(message);
+          if (resp && resp.ok === false) {
+            ctx.toast(resp.message || 'Auto-fill could not start on this page.', 'error');
+            return;
+          }
+          ctx.toast('Auto-fill running \u2014 watch the panel on the page. It never submits for you.', 'info', 5000);
+        } catch (err) {
+          ctx.toast('Auto-fill failed: ' + err.message, 'error');
         }
-        const site = jd.site || safeHost(jd.url) || 'this site';
-        host.innerHTML =
-          '<div class="job-detect">' +
-          '  <div class="jd-title">' + e(jd.title || 'Untitled role') + '</div>' +
-          '  <div class="job-meta mt-4">' + e(jd.company || 'Unknown company') + ' \u00B7 ' + e(site) + '</div>' +
-          fitLine +
-          '  <div class="row mt-8">' +
-          '    <span class="tiny muted">Ready when you are</span>' +
-          '    <button class="btn btn-primary btn-sm" id="dash-tailor-this">Tailor to this job</button>' +
-          '  </div>' +
-          '</div>';
-        host.querySelector('#dash-tailor-this').addEventListener('click', () => {
-          ctx.prefill = {
-            tab: 'tailor',
-            jdText: jd.text || '',
-            title: jd.title || '',
-            company: jd.company || '',
-            url: jd.url || '',
-          };
-          ctx.navigate('tailor');
-        });
-        ctx.toast('Job detected: ' + (jd.title || 'untitled role'), 'success');
+      })());
+    });
+  }
+
+  host.querySelector('#ctx-clear').addEventListener('click', (ev) => {
+    ctx.setBusy(ev.currentTarget, (async () => {
+      try {
+        await ctx.sendMessage({ type: 'CLEAR_TAB_CONTEXT' });
+        await ctx.refreshTabContext();
+        ctx.toast('Tab context cleared.', 'success');
       } catch (err) {
-        ctx.toast('Analyze failed: ' + err.message, 'error');
+        ctx.toast('Could not clear context: ' + err.message, 'error');
       }
     })());
   });
 }
+
+/* ------------------------------------------------------------------ */
 
 function renderRecent(container, ctx, recent) {
   const e = ctx.escapeHtml;
@@ -166,7 +244,7 @@ function renderRecent(container, ctx, recent) {
   }
   host.innerHTML = recent
     .map(
-      (a, i) =>
+      (a) =>
         '<div class="recent-item">' +
         '  <div style="min-width:0">' +
         '    <div class="recent-name">' + e(a.title || 'Untitled role') + '</div>' +
@@ -176,17 +254,6 @@ function renderRecent(container, ctx, recent) {
         '</div>'
     )
     .join('');
-}
-
-/** The SW may relay the content-script reply in slightly different shapes. */
-function extractJd(resp) {
-  if (!resp) return null;
-  if (resp.jd && (resp.jd.title || resp.jd.text || resp.jd.company)) return resp.jd;
-  if (resp.type === 'JD_DETECTED' && resp.jd) return resp.jd;
-  if (resp.detected && resp.detected.title) return resp.detected;
-  if (resp.type === 'JD_NONE' || resp.none) return null;
-  if (resp.title || resp.text) return resp; // already unwrapped by the SW
-  return null;
 }
 
 function safeHost(url) {

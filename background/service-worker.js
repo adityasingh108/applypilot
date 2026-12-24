@@ -17,13 +17,38 @@ import {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_SETTINGS = {
-  aiEndpoint: '',
-  aiKey: '',
-  aiModel: 'gpt-4o-mini',
+  aiEndpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+  // default key provided by user — replace in Settings if rotated
+  aiKey: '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',
+  aiModel: 'qwen/qwen4-35b-a3b',
   autoFillEnabled: true,
   defaultTemplate: 'clean',
   quotaLimit: 3
 };
+
+/**
+ * One-time migration for installs created by v1 (empty aiEndpoint/aiKey and
+ * the old default model): merge missing keys into stored settings WITHOUT
+ * overwriting non-empty user values. When both endpoint and key are empty
+ * the settings were never user-modified → adopt the new defaults wholesale.
+ */
+async function migrateSettings() {
+  const { settings } = await storageGet('settings');
+  if (!settings) return; // fresh install — onInstalled seeds DEFAULT_SETTINGS
+  const patch = {};
+  if (!settings.aiEndpoint && !settings.aiKey) {
+    patch.aiEndpoint = DEFAULT_SETTINGS.aiEndpoint;
+    patch.aiModel = DEFAULT_SETTINGS.aiModel;
+    patch.aiKey = DEFAULT_SETTINGS.aiKey;
+  } else {
+    if (!settings.aiEndpoint) patch.aiEndpoint = DEFAULT_SETTINGS.aiEndpoint;
+    if (!settings.aiKey) patch.aiKey = DEFAULT_SETTINGS.aiKey;
+    if (!settings.aiModel) patch.aiModel = DEFAULT_SETTINGS.aiModel;
+  }
+  if (Object.keys(patch).length) {
+    await storageSet({ settings: { ...settings, ...patch } });
+  }
+}
 
 async function storageGet(keys) {
   return chrome.storage.local.get(keys);
@@ -81,8 +106,217 @@ function setBadge(text) {
 }
 
 // ---------------------------------------------------------------------------
+// Per-tab job context + form state (v2)
+//
+// The core fix: a JD detected on a job page must survive the navigation to
+// the application form (often a new origin, e.g. Workday). Context is kept
+// for ANY same-tab navigation and only replaced by a NEW JD detection,
+// CLEAR_TAB_CONTEXT, or tabs.onRemoved. Child tabs (openerTabId) inherit a
+// copy because Workday flows often open a new tab.
+// ---------------------------------------------------------------------------
+
+const tabJobs = new Map();  // tabId -> { jd, applyUrl, sourceUrl, site, detectedAt, sessionId }
+const tabForms = new Map(); // tabId -> { fieldCount, at }
+
+/** Badge precedence: JD context over detected form. */
+function badgeFor(tabId) {
+  if (tabJobs.has(tabId)) return 'JD';
+  if (tabForms.has(tabId)) return 'FORM';
+  return '';
+}
+
+async function getActiveTab() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return tab || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/** Recompute the global badge for a tab (only meaningful when it is active). */
+async function updateBadgeForTab(tabId) {
+  try {
+    if (tabId == null) {
+      setBadge('');
+      return;
+    }
+    const tab = await getActiveTab();
+    if (tab && tab.id === tabId) setBadge(badgeFor(tabId));
+  } catch (_e) { /* cosmetic */ }
+}
+
+/** Broadcast {type:"TAB_UPDATED"} to the panel (may be closed — ignore errors). */
+async function broadcastTabUpdate(tabId, knownTab) {
+  try {
+    const tab = knownTab || (tabId != null ? await chrome.tabs.get(tabId).catch(() => null) : null);
+    const payload = {
+      type: 'TAB_UPDATED',
+      tabId,
+      url: (tab && (tab.url || tab.pendingUrl)) || '',
+      job: (tabId != null && tabJobs.get(tabId)) || null,
+      form: (tabId != null && tabForms.get(tabId)) || null
+    };
+    try {
+      chrome.runtime.sendMessage(payload).catch(() => {});
+    } catch (_e) { /* no receiver — panel closed */ }
+  } catch (_e) { /* never break the SW for a broadcast */ }
+}
+
+/**
+ * Store a detected JD as the tab's job context and persist it to history.
+ * Called for content-script JD_DETECTED notifications and ANALYZE_PAGE_REQ
+ * scan results alike.
+ */
+async function handleJdDetected(jd, tabId) {
+  try {
+    if (!jd) return;
+    await storageSet({ lastJD: jd }); // v1 compat
+    if (tabId != null) {
+      tabJobs.set(tabId, {
+        jd,
+        applyUrl: jd.applyUrl || null,
+        sourceUrl: jd.url || '',
+        site: jd.site || 'generic',
+        detectedAt: Date.now(),
+        sessionId: null
+      });
+    }
+    await persistJobHistory(jd);
+    await updateBadgeForTab(tabId);
+    await broadcastTabUpdate(tabId, null);
+  } catch (_e) { /* persistence must never break detection */ }
+}
+
+// ---------------------------------------------------------------------------
+// Visited-job history (storage.local "jobHistory")
+// ---------------------------------------------------------------------------
+
+const HISTORY_CAP = 200;
+const HISTORY_JD_CHARS = 20000;
+
+/** Strip the hash and utm_* params so revisits dedupe against first visits. */
+function normalizeHistoryUrl(raw) {
+  try {
+    const u = new URL(String(raw));
+    u.hash = '';
+    for (const key of Array.from(u.searchParams.keys())) {
+      if (/^utm_/i.test(key)) u.searchParams.delete(key);
+    }
+    return u.href;
+  } catch (_e) {
+    return String(raw || '');
+  }
+}
+
+/** Persist every detected job page (dedupe by normalized url, cap 200). */
+async function persistJobHistory(jd) {
+  if (!jd || !jd.url) return;
+  const norm = normalizeHistoryUrl(jd.url);
+  if (!norm) return;
+
+  const { jobHistory } = await storageGet('jobHistory');
+  const list = jobHistory || [];
+  const now = new Date().toISOString();
+  const idx = list.findIndex((j) => j && j.url === norm);
+
+  if (idx !== -1) {
+    // Revisit: update lastSeen/visits/applyUrl only.
+    const existing = list[idx];
+    existing.lastSeen = now;
+    existing.visits = (existing.visits || 1) + 1;
+    if (jd.applyUrl) existing.applyUrl = jd.applyUrl;
+  } else {
+    const jdText = String(jd.text || '').slice(0, HISTORY_JD_CHARS);
+    list.unshift({
+      id: 'h' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      url: norm,
+      applyUrl: jd.applyUrl || null,
+      title: jd.title || '',
+      company: jd.company || '',
+      site: jd.site || 'generic',
+      jdText,
+      jdAnalysis: analyzeJD(jdText),
+      firstSeen: now,
+      lastSeen: now,
+      visits: 1
+    });
+  }
+
+  // Newest first; drop the oldest by lastSeen beyond the cap.
+  list.sort((a, b) => new Date(b.lastSeen || 0) - new Date(a.lastSeen || 0));
+  if (list.length > HISTORY_CAP) list.length = HISTORY_CAP;
+  await storageSet({ jobHistory: list });
+}
+
+// ---------------------------------------------------------------------------
 // Optional AI tailoring (OpenAI-compatible chat/completions)
 // ---------------------------------------------------------------------------
+
+/**
+ * POST to the configured OpenAI-compatible chat/completions endpoint.
+ * Returns {ok:true, content, latencyMs} or {ok:false, error, latencyMs}.
+ * 30s AbortController timeout; any failure is non-fatal (callers fall back
+ * to the local heuristic engine).
+ */
+async function chatCompletion(settings, messages, { maxTokens = 3000 } = {}) {
+  const endpoint = /\/chat\/completions\/?$/.test(settings.aiEndpoint)
+    ? settings.aiEndpoint
+    : settings.aiEndpoint.replace(/\/$/, '') + '/chat/completions';
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  const startedAt = Date.now();
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${settings.aiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({
+        model: settings.aiModel,
+        messages,
+        stream: false,
+        temperature: 0.5,
+        max_tokens: maxTokens,
+        // qwen4: disable thinking mode so replies are clean JSON.
+        chat_template_kwargs: { enable_thinking: false }
+      }),
+      signal: controller.signal
+    });
+    if (!resp.ok) {
+      return { ok: false, error: `HTTP ${resp.status}`, latencyMs: Date.now() - startedAt };
+    }
+    const data = await resp.json();
+    const content = data?.choices?.[0]?.message?.content; // standard OpenAI shape
+    if (typeof content !== 'string') {
+      return { ok: false, error: 'No message content in response', latencyMs: Date.now() - startedAt };
+    }
+    return { ok: true, content, latencyMs: Date.now() - startedAt };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : e), latencyMs: Date.now() - startedAt };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/** Strip ```json fences and parse the first JSON object out of a reply. */
+function parseEditsJson(content) {
+  let text = String(content || '').trim();
+  const fence = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/);
+  if (fence) text = fence[1].trim();
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(text.slice(start, end + 1));
+    return parsed && Array.isArray(parsed.edits) ? parsed.edits : null;
+  } catch (_e) {
+    return null;
+  }
+}
 
 /**
  * Ask the configured OpenAI-compatible endpoint to tailor the resume.
@@ -92,10 +326,6 @@ function setBadge(text) {
  */
 async function aiTailorEdits(settings, profile, jdText) {
   if (!settings.aiEndpoint || !settings.aiKey) return null;
-
-  const endpoint = /\/chat\/completions\/?$/.test(settings.aiEndpoint)
-    ? settings.aiEndpoint
-    : settings.aiEndpoint.replace(/\/$/, '') + '/chat/completions';
 
   const system = [
     'You are a resume-tailoring assistant. You rewrite an existing resume to match a job description.',
@@ -110,47 +340,25 @@ async function aiTailorEdits(settings, profile, jdText) {
 
   const user = `RESUME JSON:\n${JSON.stringify(profile, null, 2)}\n\nJOB DESCRIPTION:\n${jdText}`;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
-  try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${settings.aiKey}`
-      },
-      body: JSON.stringify({
-        model: settings.aiModel || 'gpt-4o-mini',
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: user }
-        ]
-      }),
-      signal: controller.signal
-    });
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') return null;
+  const result = await chatCompletion(settings, [
+    { role: 'system', content: system },
+    { role: 'user', content: user }
+  ]);
+  if (!result.ok) return null;
+  return parseEditsJson(result.content);
+}
 
-    // Extract the first JSON object from the reply (models sometimes add prose).
-    const start = content.indexOf('{');
-    const end = content.lastIndexOf('}');
-    if (start === -1 || end === -1) return null;
-    let parsed;
-    try {
-      parsed = JSON.parse(content.slice(start, end + 1));
-    } catch (_e) {
-      return null;
-    }
-    if (!parsed || !Array.isArray(parsed.edits)) return null;
-    return parsed.edits;
-  } catch (_e) {
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
+/** 1-line connectivity probe for the Settings tab. Reports model + latency. */
+async function aiTestConnection(settings) {
+  const result = await chatCompletion(settings, [
+    { role: 'user', content: 'Reply with exactly: ok' }
+  ], { maxTokens: 16 });
+  return {
+    ok: result.ok,
+    model: settings.aiModel || '',
+    latencyMs: result.latencyMs,
+    message: result.ok ? 'AI endpoint responded.' : (result.error || 'AI endpoint did not respond.')
+  };
 }
 
 /**
@@ -256,7 +464,12 @@ async function analyzeActiveTab() {
       return { error: 'Could not reach this page. Reload it and try again.' };
     }
   }
-  return result || { type: 'JD_NONE' };
+  result = result || { type: 'JD_NONE' };
+  // On-demand scans feed the same tab-context state machine as passive ones.
+  if (result.type === 'JD_DETECTED' && result.jd) {
+    await handleJdDetected(result.jd, tab.id);
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -287,13 +500,27 @@ function fitScore(profile, jdText) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // ---- Notification messages (content script -> SW, no response expected) ----
   switch (msg && msg.type) {
-    case 'JD_DETECTED':
-      setBadge('JD');
-      storageSet({ lastJD: msg.jd || null });
-      return false; // handled synchronously, no response
-    case 'JD_NONE':
-      setBadge('');
+    case 'JD_DETECTED': {
+      // Store per-tab context (survives same-tab navigation) + history entry.
+      handleJdDetected(msg.jd || null, sender && sender.tab ? sender.tab.id : null);
+      return false; // handled asynchronously, no response
+    }
+    case 'JD_NONE': {
+      // A page without a JD does NOT clear the tab's stored job context
+      // (that is the whole point: job page → application form). Only
+      // recompute the badge from the stored state.
+      updateBadgeForTab(sender && sender.tab ? sender.tab.id : null);
       return false;
+    }
+    case 'FORM_DETECTED': {
+      const formTabId = sender && sender.tab ? sender.tab.id : null;
+      if (formTabId != null && msg.fieldCount) {
+        tabForms.set(formTabId, { fieldCount: Number(msg.fieldCount) || 0, at: Date.now() });
+        updateBadgeForTab(formTabId); // JD badge takes precedence
+        broadcastTabUpdate(formTabId, null);
+      }
+      return false;
+    }
     case 'AUTOFILL_PROGRESS':
     case 'AUTOFILL_DONE':
     case 'AUTOFILL_BLOCKED':
@@ -468,20 +695,22 @@ async function handleMessage(msg, sender) {
         return { error: 'Auto-fill only works on http(s) pages.' };
       }
 
+      // Attach the tab's job context (may be null — auto-fill never guesses).
+      const jobContext = tabJobs.get(tab.id) || null;
+      if (jobContext) jobContext.sessionId = msg.sessionId || null;
+      const payload = {
+        type: 'AUTOFILL_RUN',
+        profile: resume,
+        sessionId: msg.sessionId || '',
+        jobContext
+      };
+
       try {
-        return await chrome.tabs.sendMessage(tab.id, {
-          type: 'AUTOFILL_RUN',
-          profile: resume,
-          sessionId: msg.sessionId || ''
-        });
+        return await chrome.tabs.sendMessage(tab.id, payload);
       } catch (_e) {
         try {
           await injectContentScripts(tab.id);
-          return await chrome.tabs.sendMessage(tab.id, {
-            type: 'AUTOFILL_RUN',
-            profile: resume,
-            sessionId: msg.sessionId || ''
-          });
+          return await chrome.tabs.sendMessage(tab.id, payload);
         } catch (_e2) {
           return { error: 'Could not reach this page. Reload it and try again.' };
         }
@@ -570,15 +799,14 @@ async function handleMessage(msg, sender) {
     case 'AI_TEST': {
       const settings = await getSettings();
       if (!settings.aiEndpoint || !settings.aiKey) {
-        return { ok: false, message: 'Local engine active (no endpoint configured)' };
+        return {
+          ok: false,
+          model: settings.aiModel || '',
+          latencyMs: 0,
+          message: 'Local engine active (no endpoint configured)'
+        };
       }
-      const raw = await aiTailorEdits(
-        settings,
-        normalizeProfile({ basics: { name: 'Test' }, skills: ['Testing'] }),
-        'Test: reply with an empty edits array.'
-      );
-      if (raw) return { ok: true, message: 'AI endpoint responded.' };
-      return { ok: false, message: 'AI endpoint did not return valid edits JSON.' };
+      return aiTestConnection(settings);
     }
 
     case 'PROJECTION': {
@@ -595,7 +823,67 @@ async function handleMessage(msg, sender) {
         applications: [],
         quota: { week: isoWeekKey(), used: 0 }
       });
+      tabJobs.clear();
+      tabForms.clear();
       setBadge('');
+      return { ok: true };
+    }
+
+    // ---------------- v2: visited-job history (§3) ----------------
+    case 'GET_HISTORY': {
+      const { jobHistory } = await storageGet('jobHistory');
+      return { jobs: jobHistory || [] };
+    }
+
+    case 'DELETE_HISTORY_ITEM': {
+      const { jobHistory } = await storageGet('jobHistory');
+      const list = jobHistory || [];
+      const idx = list.findIndex((j) => j && j.id === msg.id);
+      const removed = idx !== -1 ? list.splice(idx, 1)[0] : null;
+      await storageSet({ jobHistory: list });
+      if (removed) {
+        // Also drop any tab context pointing at the removed job's URL.
+        for (const [id, ctx] of tabJobs) {
+          if (ctx && normalizeHistoryUrl(ctx.jd?.url || ctx.sourceUrl || '') === removed.url) {
+            tabJobs.delete(id);
+            updateBadgeForTab(id);
+            broadcastTabUpdate(id, null);
+          }
+        }
+      }
+      return { ok: true };
+    }
+
+    case 'CLEAR_HISTORY': {
+      await storageSet({ jobHistory: [] });
+      return { ok: true };
+    }
+
+    // ---------------- v2: per-tab context (§2 / §4) ----------------
+    case 'GET_TAB_CONTEXT': {
+      const tab = await getActiveTab();
+      if (!tab || tab.id == null) {
+        return { tabId: null, url: '', job: null, form: null, sessionId: null };
+      }
+      const job = tabJobs.get(tab.id) || null;
+      const form = tabForms.get(tab.id) || null;
+      return {
+        tabId: tab.id,
+        url: tab.url || tab.pendingUrl || '',
+        job,
+        form,
+        sessionId: job ? (job.sessionId || null) : null
+      };
+    }
+
+    case 'CLEAR_TAB_CONTEXT':
+    case 'TAB_CONTEXT_REMOVED': {
+      const tab = await getActiveTab();
+      if (tab && tab.id != null) {
+        tabJobs.delete(tab.id);
+        await updateBadgeForTab(tab.id);
+        await broadcastTabUpdate(tab.id, tab);
+      }
       return { ok: true };
     }
 
@@ -610,24 +898,90 @@ async function handleMessage(msg, sender) {
 
 chrome.commands?.onCommand?.addListener?.(async (command) => {
   if (command !== 'analyze-page') return;
-  const result = await analyzeActiveTab();
-  if (result && result.type === 'JD_DETECTED') {
-    setBadge('JD');
-    await storageSet({ lastJD: result.jd || null });
-  } else {
-    setBadge('');
-  }
-  // Tell the popup if it happens to be open.
+  const result = await analyzeActiveTab(); // stores tab context + history
+  // Tell the panel if it happens to be open.
   try {
     chrome.runtime.sendMessage({ type: 'PAGE_ANALYZED', result }).catch(() => {});
-  } catch (_e) { /* popup closed — ignore */ }
+  } catch (_e) { /* panel closed — ignore */ }
 });
+
+// ---------------------------------------------------------------------------
+// Tab lifecycle: context inheritance, badge recompute, TAB_UPDATED broadcasts
+// (§2). The side panel stays open across tab switches, so it learns about the
+// active tab through broadcasts instead of holding stale state.
+// ---------------------------------------------------------------------------
+
+try {
+  chrome.tabs.onCreated?.addListener?.((tab) => {
+    try {
+      if (tab && tab.id != null && tab.openerTabId != null && tabJobs.has(tab.openerTabId)) {
+        const parent = tabJobs.get(tab.openerTabId);
+        // Inherit a COPY (Workday flows often open the application in a new tab).
+        tabJobs.set(tab.id, {
+          jd: parent.jd ? { ...parent.jd } : null,
+          applyUrl: parent.applyUrl || null,
+          sourceUrl: parent.sourceUrl || '',
+          site: parent.site || 'generic',
+          detectedAt: parent.detectedAt || Date.now(),
+          sessionId: null
+        });
+      }
+    } catch (_e) { /* never break on tab events */ }
+  });
+} catch (_e) { /* tabs API unavailable */ }
+
+try {
+  chrome.tabs.onActivated?.addListener?.((info) => {
+    try {
+      setBadge(badgeFor(info.tabId));
+    } catch (_e) { /* cosmetic */ }
+    broadcastTabUpdate(info.tabId, null);
+  });
+} catch (_e) { /* tabs API unavailable */ }
+
+try {
+  chrome.tabs.onUpdated?.addListener?.((tabId, changeInfo, tab) => {
+    // Only meaningful page transitions (not favicon/title noise).
+    if (!changeInfo || (changeInfo.status !== 'complete' && changeInfo.url == null)) return;
+    // Recompute the badge for the active tab (global badge shows it).
+    getActiveTab().then((active) => {
+      if (active && active.id === tabId) setBadge(badgeFor(tabId));
+    }).catch(() => {});
+    broadcastTabUpdate(tabId, tab);
+  });
+} catch (_e) { /* tabs API unavailable */ }
+
+try {
+  chrome.tabs.onRemoved?.addListener?.((tabId) => {
+    tabJobs.delete(tabId);
+    tabForms.delete(tabId);
+  });
+} catch (_e) { /* tabs API unavailable */ }
+
+// ---------------------------------------------------------------------------
+// Side panel: the toolbar icon opens the panel (v1 used a popup). Feature-
+// detected — sidePanel landed in Chrome 114 (our minimum is 111).
+// ---------------------------------------------------------------------------
+
+function enableSidePanelOnActionClick() {
+  try {
+    const result = chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true });
+    if (result && typeof result.catch === 'function') result.catch(() => {});
+  } catch (_e) { /* sidePanel unavailable on older Chrome */ }
+}
+
+// Runs on every service-worker start (browser launch, update, event wake)…
+enableSidePanelOnActionClick();
+// …and the startup migration backfills LLM defaults for existing installs
+// (v1 shipped an empty endpoint/key) without overwriting user values.
+migrateSettings().catch(() => {});
 
 // ---------------------------------------------------------------------------
 // Install: seed defaults
 // ---------------------------------------------------------------------------
 
 chrome.runtime.onInstalled.addListener(async () => {
+  enableSidePanelOnActionClick();
   const { settings, applications, quota } = await storageGet(['settings', 'applications', 'quota']);
   const patch = {};
   if (!settings) patch.settings = DEFAULT_SETTINGS;

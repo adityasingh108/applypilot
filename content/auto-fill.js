@@ -37,7 +37,8 @@
     planned: 1,
     lastProgressAt: 0,
     profile: null,
-    sessionId: ''
+    sessionId: '',
+    jobContext: null // { jd, applyUrl, sourceUrl, site, detectedAt, sessionId } | null
   };
 
   // -------------------------------------------------------------------------
@@ -187,6 +188,22 @@
     return edu ? 'bachelor' : ''; // has education but unknown level → don't guess
   }
 
+  /** Site or host name of the job context, else the company — never invented. */
+  function jobSourceName(ctx) {
+    if (!ctx) return '';
+    const hostOf = (raw) => {
+      try {
+        return new URL(raw).hostname.replace(/^www\./, '');
+      } catch (_e) {
+        return '';
+      }
+    };
+    if (ctx.site && ctx.site !== 'generic') return ctx.site;
+    const host = hostOf(ctx.sourceUrl || ctx.jd?.url || '');
+    if (host) return host;
+    return ctx.jd?.company || '';
+  }
+
   // -------------------------------------------------------------------------
   // Field dictionary: matcher regexes over the combined hint text.
   // Order matters: more specific defs come first.
@@ -206,7 +223,11 @@
     { key: 'currentCompany', re: /current (company|employer)|company[ _-]?name|most recent (company|employer)|organization|organisation/, value: (p) => latestExperience(p)?.company || '' },
     { key: 'location', re: /location|current city|where do you live|city and (state|country)|your city/, value: (p) => p.basics?.location || '' },
     { key: 'school', re: /school|university|college|institution|campus/, value: (p) => (p.education || [])[0]?.school || '' },
-    { key: 'degree', re: /degree|field of study|major|education level|highest (level|qualification)/, value: (p) => (p.education || [])[0]?.degree || '' }
+    { key: 'degree', re: /degree|field of study|major|education level|highest (level|qualification)/, value: (p) => (p.education || [])[0]?.degree || '' },
+    // v2 additions: filled ONLY from the tab's job context — never guessed
+    // when jobContext is null (the value functions return '' in that case).
+    { key: 'jobTitle', re: /position applied|job title|which (role|position|job)|what (role|position|job)|role (you'?re? )?(are )?apply|position (you'?re? )?(are )?apply|requisition title|title of the (job|position|role)/, value: (p, ctx) => ctx?.jd?.title || '' },
+    { key: 'howDidYouHear', re: /how did you (hear|find|learn)|where did you (find|hear)|referral source|source of (the|this) (job|application|role)/, value: (p, ctx) => { const name = jobSourceName(ctx); return name ? `Found the role on ${name} job listing` : ''; } }
   ];
 
   /** Question contexts we only answer with an explicit NEEDS REVIEW. */
@@ -349,7 +370,7 @@
 
   /** Answer yes/no radios/selects. Returns true when handled. */
   function answerChoice(el, hint, def) {
-    let value = def.value(state.profile);
+    let value = def.value(state.profile, state.jobContext);
     if (el instanceof HTMLSelectElement) {
       const options = Array.from(el.options);
       if (/authorized to work/.test(hint)) {
@@ -377,7 +398,7 @@
         return { status: 'skip' }; // no profile flag — never guess
       }
       if (def) {
-        const value = String(def.value(state.profile) || '').toLowerCase();
+        const value = String(def.value(state.profile, state.jobContext) || '').toLowerCase();
         const match = group.find((r) => {
           const lab = (r.closest('label')?.textContent || r.value || hintFor(r)).trim().toLowerCase();
           return value && lab.includes(value.slice(0, Math.min(12, value.length)));
@@ -444,7 +465,7 @@
         }
         continue;
       }
-      const value = def.value(state.profile);
+      const value = def.value(state.profile, state.jobContext);
       if (!value) {
         state.skipped += 1;
         overlay.log(`Skipped: ${def.key} not in your profile (needs your answer)`, 'skip');
@@ -511,10 +532,69 @@
   }
 
   // -------------------------------------------------------------------------
+  // Form detection (v2 §2): passive scan on load and after Next clicks. It
+  // ONLY notifies the service worker ({type:"FORM_DETECTED", fieldCount}) —
+  // it never auto-runs anything (the panel prompts the user).
+  // -------------------------------------------------------------------------
+
+  const FORM_MARKER_RE = /\bapply|application|upload|resume|work authorization|how did you hear\b/i;
+  const FORM_DETECT_DEBOUNCE_MS = 500;
+  const FORM_DETECT_THROTTLE_MS = 2500;
+  const FORM_DETECT_RESEND_MS = 60000;
+
+  const formDetect = { lastSignature: '', lastSentAt: 0, timer: null };
+
+  /** Visible text-ish inputs / selects / textareas (radios/checkboxes excluded). */
+  function visibleFormFieldCount() {
+    let n = 0;
+    for (const el of document.querySelectorAll('input, select, textarea')) {
+      if (el instanceof HTMLInputElement) {
+        const t = el.type.toLowerCase();
+        if (['hidden', 'button', 'submit', 'reset', 'image', 'file', 'password', 'checkbox', 'radio'].includes(t)) continue;
+      }
+      if (!el.disabled && visible(el)) n += 1;
+    }
+    return n;
+  }
+
+  /**
+   * Application-form signature: a <form> (or ≥5 visible inputs/selects) plus
+   * marker text. Sent ONCE per page/form layout (signature guard + throttle).
+   */
+  function detectApplicationForm() {
+    try {
+      const fieldCount = visibleFormFieldCount();
+      if (!fieldCount) return;
+      const hasForm = document.querySelector('form') != null;
+      if (!hasForm && fieldCount < 5) return;
+      const pageText = (document.body && document.body.innerText ? document.body.innerText : '')
+        .slice(0, 30000)
+        .toLowerCase();
+      if (!FORM_MARKER_RE.test(pageText)) return;
+
+      const now = Date.now();
+      const signature = `${location.href}|${fieldCount}|${
+        candidateFields().map((el) => hintFor(el)).join('§').slice(0, 800)
+      }`;
+      if (signature === formDetect.lastSignature && now - formDetect.lastSentAt < FORM_DETECT_RESEND_MS) return;
+      if (now - formDetect.lastSentAt < FORM_DETECT_THROTTLE_MS) return;
+
+      formDetect.lastSignature = signature;
+      formDetect.lastSentAt = now;
+      sendRuntime({ type: 'FORM_DETECTED', fieldCount });
+    } catch (_e) { /* never break the page */ }
+  }
+
+  function scheduleFormDetect() {
+    if (formDetect.timer) clearTimeout(formDetect.timer);
+    formDetect.timer = setTimeout(detectApplicationForm, FORM_DETECT_DEBOUNCE_MS);
+  }
+
+  // -------------------------------------------------------------------------
   // Main run loop
   // -------------------------------------------------------------------------
 
-  async function runAutofill(profile, sessionId) {
+  async function runAutofill(profile, sessionId, jobContext) {
     state.running = true;
     state.paused = false;
     state.aborted = false;
@@ -526,9 +606,15 @@
     state.planned = 6; // rough initial estimate; refined as pages are scanned
     state.profile = profile;
     state.sessionId = sessionId || '';
+    state.jobContext = jobContext || null;
 
     await createOverlay();
     overlay.log('ApplyPilot auto-fill started', 'ok');
+    if (state.jobContext && state.jobContext.jd) {
+      overlay.log(`Job context: ${state.jobContext.jd.title || 'detected role'}${state.jobContext.jd.company ? ' @ ' + state.jobContext.jd.company : ''}`, 'ok');
+    } else {
+      overlay.log('No job context for this tab — role fields left for you', 'skip');
+    }
 
     let lastFormHash = '';
     for (let page = 1; page <= MAX_PAGES; page++) {
@@ -555,6 +641,7 @@
           action.button.click();
         } catch (_e) { /* ignore */ }
         await waitForSettle();
+        detectApplicationForm(); // re-detect the next wizard page (notify only)
         continue;
       }
 
@@ -624,7 +711,7 @@
     }
     try {
       sendResponse({ ok: true });
-      runAutofill(msg.profile, msg.sessionId).catch(() => {
+      runAutofill(msg.profile, msg.sessionId, msg.jobContext).catch(() => {
         // Last-resort guard: the page must never break.
         sendRuntime({ type: 'AUTOFILL_BLOCKED', reason: 'Unexpected error while filling.' });
         state.running = false;
@@ -634,4 +721,22 @@
     }
     return false;
   });
+
+  // -------------------------------------------------------------------------
+  // Passive form detection: initial scan + debounced observer (SPA wizards).
+  // Notification only — auto-fill NEVER runs without an explicit AUTOFILL_RUN.
+  // -------------------------------------------------------------------------
+
+  try {
+    const formObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'childList' && m.addedNodes.length > 0) {
+          scheduleFormDetect();
+          return;
+        }
+      }
+    });
+    formObserver.observe(document.documentElement, { childList: true, subtree: true });
+    scheduleFormDetect();
+  } catch (_e) { /* observer unavailable — initial scan below still runs */ }
 })();

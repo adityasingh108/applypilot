@@ -34,11 +34,16 @@
 
 * { box-sizing: border-box; }
 
+/* Side-panel layout: the page is loaded as a Chrome side panel, so it must
+   fill whatever viewport it gets (min 280px, comfortable up to 600px+).
+   No fixed width; the whole page is exactly as tall as the viewport and each
+   section scrolls internally. */
 html, body {
   margin: 0;
   padding: 0;
-  width: 420px;
-  height: 600px;
+  width: 100%;
+  min-width: 280px;
+  height: 100vh;
   overflow: hidden;
   background: var(--slate-100);
   color: var(--ink);
@@ -51,8 +56,8 @@ html, body {
 
 .app {
   display: flex;
-  width: 420px;
-  height: 600px;
+  width: 100%;
+  height: 100%;
 }
 
 /* ---------- Left icon rail ---------- */
@@ -66,6 +71,10 @@ html, body {
   align-items: stretch;
   padding: 8px 0;
   gap: 2px;
+  /* The panel can be short: the rail scrolls on its own if 9 tabs + brand
+     do not fit, so the nav never breaks. */
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 .rail-brand {
@@ -128,7 +137,7 @@ html, body {
 .view {
   flex: 1;
   min-width: 0;
-  height: 600px;
+  height: 100%;
   overflow-y: auto;
   padding: 14px 14px 22px;
   scrollbar-width: thin;
@@ -171,6 +180,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap; /* panels down to 280px: items wrap under instead of overflowing */
 }
 .row-start { display: flex; align-items: center; gap: 8px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -540,6 +550,7 @@ input[type="file"] {
 
 .pipe-chip {
   flex: 1;
+  min-width: 0; /* 4 chips across a 280px panel: labels wrap, never overflow */
   background: #fff;
   border: 1px solid var(--slate-200);
   border-radius: var(--radius-sm);
@@ -559,6 +570,7 @@ input[type="file"] {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--slate-500);
+  overflow-wrap: break-word; /* long labels like "INTERVIEW" wrap on tiny panels */
 }
 
 .pipe-count.c-applied { color: var(--blue); }
@@ -577,6 +589,7 @@ input[type="file"] {
   padding: 10px 4px;
   cursor: pointer;
   font-family: inherit;
+  min-width: 0;
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 
@@ -813,7 +826,7 @@ input[type="file"] {
   margin-top: 8px;
 }
 
-.diff-col { max-height: 260px; overflow-y: auto; scrollbar-width: thin; }
+.diff-col { min-width: 0; max-height: 260px; overflow-y: auto; scrollbar-width: thin; }
 
 .diff-col-head {
   position: sticky;
@@ -1001,6 +1014,7 @@ input[type="file"] {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap; /* the Upgrade button drops under the text on narrow panels */
   font-size: 12px;
   color: var(--slate-600);
 }
@@ -1029,4 +1043,159 @@ input[type="file"] {
   padding: 10px;
   font-size: 11.5px;
   color: var(--slate-600);
+}
+
+/* ============================================================
+   v2 — side-panel responsive rules.
+   Base layout targets 280–600px+; these tighten spacing as the
+   panel narrows. 280px is the minimum supported width.
+   ============================================================ */
+
+@media (max-width: 480px) {
+  .view { padding: 10px 10px 20px; }
+  .card { padding: 10px; }
+  .grid-2, .qa-grid, .tpl-grid { gap: 6px; }
+  .qa-btn { padding: 8px 2px; }
+  .section-title { margin: 12px 0 5px; }
+  .empty { padding: 16px 10px; }
+  .preview-pane { max-height: 280px; }
+}
+
+@media (max-width: 360px) {
+  /* Rail collapses to icon-only so the content keeps >= 230px. */
+  .rail { width: 46px; flex: 0 0 46px; }
+  .rail-btn { margin: 0 3px; padding: 8px 0; }
+  .rail-btn .rail-label { display: none; }
+  .rail-brand { padding: 6px 2px 8px; }
+  .view { padding: 8px 8px 16px; }
+  .grid-2 { grid-template-columns: 1fr; } /* stacked fields at the minimum */
+}
+
+/* ============================================================
+   v2 — new components (History tab, Current-tab card, AI status)
+   ============================================================ */
+
+/* ---------- History tab ---------- */
+
+.hist-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.hist-controls .hist-filter { flex: 1 1 120px; min-width: 0; }
+.hist-controls .hist-sort { width: auto; flex: 0 0 auto; font-size: 11.5px; }
+
+.hist-count { white-space: nowrap; }
+
+.hist-item {
+  border: 1px solid var(--slate-200);
+  border-radius: var(--radius);
+  background: #fff;
+  box-shadow: var(--shadow);
+  padding: 9px 10px;
+  min-width: 0;
+}
+
+.hist-main { min-width: 0; }
+
+.hist-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  overflow-wrap: break-word;
+}
+
+.hist-meta {
+  font-size: 11px;
+  color: var(--slate-500);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.hist-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+/* Disabled pseudo-button that still shows its tooltip (title on a real
+   <button disabled> is unreliable across platforms). */
+.hist-apply-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.hist-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--red);
+  font-weight: 700;
+}
+
+.hist-explainer {
+  font-size: 11px;
+  color: var(--slate-500);
+  margin-top: 8px;
+}
+
+/* ---------- Current tab context card (dashboard) ---------- */
+
+.ctx-site { flex: 0 0 auto; }
+
+.ctx-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ctx-form-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--green);
+}
+
+.ctx-url {
+  font-size: 11px;
+  color: var(--slate-500);
+  overflow-wrap: break-word;
+}
+
+/* ---------- Settings AI status ---------- */
+
+.ai-status-line {
+  margin-top: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.ai-status-line .ai-status-ok { color: var(--green); }
+.ai-status-line .ai-status-err { color: var(--red); }
+.ai-status-line .ai-status-neutral { color: var(--slate-500); font-weight: 500; }
+
+.field-warning {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  background: var(--amber-soft);
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  color: #92400e;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 6px 8px;
+  margin-top: 5px;
 }

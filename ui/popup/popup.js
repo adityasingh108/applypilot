@@ -1,6 +1,9 @@
 /* ============================================================================
    CONTRACT ADDITIONS (UI→SW messages implemented by this UI):
    IMPORT_RESUME_TEXT, EXPORT_DOCX, EXPORT_PDF, GET_DIFF, AI_TEST, PROJECTION
+   plus the v2 messages:
+   GET_TAB_CONTEXT, GET_HISTORY, DELETE_HISTORY_ITEM, CLEAR_HISTORY,
+   CLEAR_TAB_CONTEXT
 
    Shapes used by this UI (the SW agent is being told to implement these):
      {type:"IMPORT_RESUME_TEXT", text}        -> resp {ok, profile}   (heuristic
@@ -14,16 +17,32 @@
         optional AI endpoint/key/model from settings)
      {type:"PROJECTION", issueIds:[...]}      -> resp {score}         (projected
         ATS score if the listed issues are fixed)
+     {type:"GET_TAB_CONTEXT"}                 -> resp {tabId, url, job, form,
+                                                  sessionId} for the ACTIVE tab
+                                                  (job = jobContext|null,
+                                                  form = {fieldCount, at}|null)
+     {type:"GET_HISTORY"}                     -> resp {jobs:[{id, url, applyUrl,
+                                                  title, company, site, jdText,
+                                                  jdAnalysis, firstSeen, lastSeen,
+                                                  visits}]} (newest first)
+     {type:"DELETE_HISTORY_ITEM", id}         -> resp {ok}
+     {type:"CLEAR_HISTORY"}                   -> resp {ok}
+     {type:"CLEAR_TAB_CONTEXT"}               -> resp {ok}
+
+   Inbound SW broadcast handled by this UI:
+     {type:"TAB_UPDATED", tabId, url, job, form} -> stored on ctx.activeTab;
+        if the Dashboard is visible its context card refreshes (v2 contract §4)
 
    Everything else is exactly the v1 message API from EXTENSION_CONTRACT.md.
    ============================================================================ */
 
-import { renderDashboard } from './dashboard.js';
+import { renderDashboard, refreshDashboardContext } from './dashboard.js';
 import { renderResumeTab } from './resume-tab.js';
 import { renderTailorTab } from './tailor-tab.js';
 import { renderAtsTab } from './ats-tab.js';
 import { renderJobsTab } from './jobs-tab.js';
 import { renderTrackerTab } from './tracker-tab.js';
+import { renderHistoryTab } from './history-tab.js';
 import { renderBuilderTab } from './builder-tab.js';
 import { renderSettingsTab } from './settings-tab.js';
 
@@ -76,6 +95,12 @@ const TABS = [
     label: 'Tracker',
     icon: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="4" width="4.5" height="16" rx="1.5"/><rect x="9.8" y="4" width="4.5" height="10" rx="1.5"/><rect x="16.5" y="4" width="4.5" height="13" rx="1.5"/></svg>',
     render: renderTrackerTab,
+  },
+  {
+    id: 'history',
+    label: 'History',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+    render: renderHistoryTab,
   },
   {
     id: 'builder',
@@ -275,6 +300,54 @@ async function refreshState({ silent = true } = {}) {
 let prefill = null; // { tab, ...payload } — consumed by the target tab on render
 
 /* ------------------------------------------------------------------ */
+/* Active-tab context (v2 §2/§4)                                       */
+/* The side panel persists across browser-tab switches, so it must      */
+/* track which tab the user is looking at and refresh reactively.      */
+/* ------------------------------------------------------------------ */
+
+let activeTabId = 'dashboard'; // which panel tab is currently rendered
+
+let tabContext = {
+  tabId: null,
+  url: '',
+  job: null,   // jobContext {jd, applyUrl, sourceUrl, site, detectedAt, sessionId} | null
+  form: null,  // {fieldCount, at} | null
+  sessionId: null,
+};
+
+/** Ask the SW for the active tab's context (GET_TAB_CONTEXT) and refresh the
+ *  dashboard context card if the dashboard is visible. Silent on failure. */
+async function refreshTabContext() {
+  try {
+    const resp = await sendMessage({ type: 'GET_TAB_CONTEXT' });
+    tabContext = {
+      tabId: resp.tabId != null ? resp.tabId : null,
+      url: resp.url || '',
+      job: resp.job || null,
+      form: resp.form || null,
+      sessionId: (resp.job && resp.job.sessionId) || resp.sessionId || null,
+    };
+  } catch (_) {
+    /* Older SW / outside Chrome: keep whatever context we have; every
+       consumer degrades to its "no job detected" empty state. */
+  }
+  refreshDashboardIfVisible();
+  return tabContext;
+}
+
+/** Re-render the dashboard's live context card — only if it is on screen. */
+function refreshDashboardIfVisible() {
+  if (activeTabId !== 'dashboard') return;
+  const view = document.getElementById('view');
+  if (!view) return;
+  try {
+    refreshDashboardContext(view, ctx); // exported hook from dashboard.js
+  } catch (_) {
+    /* Dashboard not mounted / mid-render — the next full render catches up. */
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Structured profile preview (used by Tailor tab results pane)        */
 /* ------------------------------------------------------------------ */
 
@@ -347,6 +420,8 @@ const ctx = {
   profilePreviewHtml,
   get prefill() { return prefill; },
   set prefill(v) { prefill = v; },
+  get activeTab() { return tabContext; }, // {tabId, url, job, form, sessionId}
+  refreshTabContext,
 };
 
 function renderRail(activeId) {
@@ -374,6 +449,7 @@ function renderRail(activeId) {
 
 function navigate(tabId) {
   const tab = TABS.find((t) => t.id === tabId) || TABS[0];
+  activeTabId = tab.id;
   renderRail(tab.id);
 
   const view = document.getElementById('view');
@@ -390,6 +466,9 @@ function navigate(tabId) {
     const retry = view.querySelector('#ap-retry');
     if (retry) retry.addEventListener('click', () => navigate(tab.id));
   }
+  // Landing on the dashboard always re-syncs the live tab context (the panel
+  // may have been sitting on another section while the user browsed).
+  if (tab.id === 'dashboard') refreshTabContext();
 }
 
 /* ------------------------------------------------------------------ */
@@ -412,11 +491,29 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
       case 'AUTOFILL_BLOCKED':
         toast('Auto-fill stopped: ' + (msg.reason || 'unknown reason'), 'error', 5000);
         break;
+      case 'TAB_UPDATED':
+        // v2 §4: SW broadcast whenever the active tab (or its context) changes.
+        tabContext = {
+          tabId: msg.tabId != null ? msg.tabId : tabContext.tabId,
+          url: msg.url || '',
+          job: msg.job || null,
+          form: msg.form || null,
+          sessionId: (msg.job && msg.job.sessionId) || null,
+        };
+        refreshDashboardIfVisible();
+        break;
       default:
         break;
     }
   });
 }
+
+// The side panel persists across browser-tab switches: when the user returns
+// focus to the panel, re-ask the SW for the active tab's context so the
+// dashboard never shows stale info (v2 §4).
+window.addEventListener('focus', () => {
+  refreshTabContext();
+});
 
 /* ------------------------------------------------------------------ */
 /* Init                                                                */
@@ -431,6 +528,9 @@ async function init() {
     toast('Could not reach the background service: ' + e.message, 'error');
     return;
   }
+  // Startup context load (v2): active tab {tabId, url, job, form, sessionId}.
+  // Silent on failure — an older SW simply keeps the "no job" empty state.
+  refreshTabContext();
   // Re-render the dashboard once real state has arrived (silent failure is
   // fine outside Chrome — tabs still render with defaults and every action
   // reports a friendly error via toast).
