@@ -41,6 +41,13 @@ function clone(v) {
  * Bring any (possibly partial / messy) object into a valid profile:
  * fills missing fields with empty defaults, assigns stable ids where absent,
  * trims strings, de-duplicates skills. Never throws.
+ *
+ * v3.0.1 fix ("multiple experiences / projects after parsing"): duplicate
+ * experience entries (same company+role — parser echoes, repeated imports)
+ * are now MERGED instead of appended, identical bullets inside an entry are
+ * de-duplicated, and education/projects/certifications are de-duplicated
+ * by their natural key. This runs on EVERY write path (import, save, tailor
+ * output), so it is also the safety net for LLM pipeline output.
  */
 export function normalizeProfile(raw) {
   const p = raw && typeof raw === 'object' ? raw : {};
@@ -84,43 +91,97 @@ export function normalizeProfile(raw) {
   }
 
   if (Array.isArray(p.experience)) {
+    // v3.0.1: index of the first entry per "company|role" key for merging.
+    const byCompanyRole = new Map();
     for (const e of p.experience) {
       if (!e || typeof e !== 'object') continue;
+      const company = clean(e.company);
+      const role = clean(e.role);
+      const bulletsRaw = Array.isArray(e.bullets)
+        ? e.bullets
+            .map((b) => (typeof b === 'string' ? { text: b } : b))
+            .filter((b) => b && clean(b.text))
+            .map((b) => ({ id: clean(b.id) || genId('b'), text: clean(b.text) }))
+        : [];
+
+      // Fully empty shells (parser artifacts) are dropped outright.
+      if (!company && !role && !bulletsRaw.length) continue;
+
+      const key = (company + '|' + role).toLowerCase();
+      if ((company || role) && byCompanyRole.has(key)) {
+        // Duplicate company+role: merge bullets + fill missing metadata
+        // into the first entry instead of appending a second one.
+        const target = out.experience[byCompanyRole.get(key)];
+        const known = new Set(target.bullets.map((b) => b.text.toLowerCase()));
+        for (const b of bulletsRaw) {
+          if (!known.has(b.text.toLowerCase())) {
+            target.bullets.push(b);
+            known.add(b.text.toLowerCase());
+          }
+        }
+        if (!target.location && clean(e.location)) target.location = clean(e.location);
+        if (!target.start && clean(e.start)) target.start = clean(e.start);
+        if (!target.end && clean(e.end)) target.end = clean(e.end);
+        continue;
+      }
+
+      // De-duplicate identical bullets inside a single entry.
+      const known = new Set();
+      const bullets = [];
+      for (const b of bulletsRaw) {
+        const bk = b.text.toLowerCase();
+        if (!known.has(bk)) {
+          known.add(bk);
+          bullets.push(b);
+        }
+      }
+
       out.experience.push({
         id: clean(e.id) || genId('exp'),
-        company: clean(e.company),
-        role: clean(e.role),
+        company,
+        role,
         location: clean(e.location),
         start: clean(e.start),
         end: clean(e.end),
-        bullets: Array.isArray(e.bullets)
-          ? e.bullets
-              .map((b) => (typeof b === 'string' ? { text: b } : b))
-              .filter((b) => b && clean(b.text))
-              .map((b) => ({ id: clean(b.id) || genId('b'), text: clean(b.text) }))
-          : []
+        bullets
       });
+      if (company || role) byCompanyRole.set(key, out.experience.length - 1);
     }
   }
 
   for (const key of ['education', 'projects', 'certifications']) {
     if (!Array.isArray(p[key])) continue;
+    const seen = new Set(); // v3.0.1: dedup by natural key
     for (const item of p[key]) {
       if (!item || typeof item !== 'object') continue;
       const id = clean(item.id) || genId(key.slice(0, 3));
       if (key === 'education') {
+        const school = clean(item.school);
+        const degree = clean(item.degree);
+        const dk = (school + '|' + degree).toLowerCase();
+        if (seen.has(dk)) continue;
+        seen.add(dk);
         out.education.push({
-          id, school: clean(item.school), degree: clean(item.degree),
+          id, school, degree,
           field: clean(item.field), start: clean(item.start), end: clean(item.end)
         });
       } else if (key === 'projects') {
-        out.projects.push({
-          id, name: clean(item.name),
-          description: typeof item.description === 'string' ? item.description.trim() : ''
-        });
+        const name = clean(item.name);
+        const description = typeof item.description === 'string' ? item.description.trim() : '';
+        if (!name && !description) continue;
+        // Dedup by name; unnamed projects fall back to their description.
+        const dk = (name || description.slice(0, 60)).toLowerCase();
+        if (seen.has(dk)) continue;
+        seen.add(dk);
+        out.projects.push({ id, name, description });
       } else {
+        const name = clean(item.name);
+        if (!name && !clean(item.issuer)) continue;
+        const dk = name.toLowerCase();
+        if (seen.has(dk)) continue;
+        seen.add(dk);
         out.certifications.push({
-          id, name: clean(item.name), issuer: clean(item.issuer), year: clean(item.year)
+          id, name, issuer: clean(item.issuer), year: clean(item.year)
         });
       }
     }
@@ -317,8 +378,16 @@ export function parseResumeText(text) {
   for (const b of splitBullets(skillText)) skills.push(...b.split(/[,;•|·]/).map(clean).filter(Boolean));
 
   // --- Experience -----------------------------------------------------------
+  // v3.0.1 fixes for "parsing produced multiple experiences":
+  //   1. A standalone date line ("Jan 2020 – Present", very common in
+  //      PDF-extracted text) attaches to the entry it belongs to instead of
+  //      spawning a phantom empty entry.
+  //   2. Long sentence-like lines (bullet continuations that lost their
+  //      marker during extraction) are treated as bullet text, not as new
+  //      role/company headers.
   const experience = [];
   let entry = null;
+  let pendingDates = ''; // date range seen before the entry it belongs to
   const flush = () => {
     if (entry) experience.push(entry);
     entry = null;
@@ -336,25 +405,48 @@ export function parseResumeText(text) {
       continue;
     }
     const cleaned = clean(line);
-    if (DATE_RE.test(cleaned) || /[-—–|]|\bat\b/i.test(cleaned)) {
+    const dateMatch = cleaned.match(DATE_RE);
+    const hasDate = Boolean(dateMatch);
+    const withoutDates = hasDate
+      ? cleaned.replace(dateMatch[0], ' ').replace(/\s{2,}/g, ' ').trim()
+      : cleaned;
+    // Sentence-like lines are body text, never a role/company header.
+    const looksLikeBody = /[.;,]$/.test(cleaned) || cleaned.split(/\s+/).length > 14;
+
+    if (hasDate && !withoutDates) {
+      // Standalone date line: attach to the current entry (or hold for the
+      // next one) — NEVER create an empty phantom entry.
+      if (entry && !entry.start && !entry.end) {
+        const { start, end } = parseDateRange(dateMatch[0]);
+        entry.start = start;
+        entry.end = end;
+      } else {
+        pendingDates = dateMatch[0];
+      }
+      continue;
+    }
+
+    if (!looksLikeBody && (hasDate || /\s+at\s+|\||[—–]/.test(withoutDates))) {
       // New company/role line: flush previous entry.
       flush();
       const rc = parseRoleCompany(cleaned);
-      const { start, end } = parseDateRange(rc.dates);
+      const dates = rc.dates || pendingDates;
+      const { start, end } = parseDateRange(dates);
       entry = newEntry();
       entry.role = rc.role.replace(/[,;]$/, '');
       entry.company = rc.company.replace(/[,;]$/, '');
       entry.location = rc.location;
       entry.start = start;
       entry.end = end;
+      pendingDates = '';
       continue;
     }
+
     if (entry) {
       // Continuation of a bullet without a marker (multi-line bullet).
       entry.bullets.push({ id: genId('b'), text: cleaned });
     } else {
       // Free-form line before the first recognizable role line; treat as role.
-      flush();
       entry = newEntry();
       entry.role = cleaned.replace(/[,;]$/, '');
     }
@@ -385,22 +477,38 @@ export function parseResumeText(text) {
   }
 
   // --- Projects --------------------------------------------------------------
+  // v3.0.1 fix for "multiple projects": bullets under a project name line
+  // extend THAT project's description instead of each becoming its own
+  // project entry. Order-preserving single pass over the raw lines.
   const projects = [];
-  for (const line of nonBulletLines(sections.projects.join('\n'))) {
+  let currentProject = null;
+  for (const lineRaw of sections.projects) {
+    const line = lineRaw.replace(/^\s+/, '');
+    if (!line.trim()) continue;
+    const isBullet = /^[-•*▪◦‣]\s+/.test(line);
     const t = clean(line);
     if (!t) continue;
-    const pm = t.match(/^(.+?)\s*[—–|:-]\s*(.+)$/);
-    if (pm && pm[1].length <= 60) {
-      projects.push({ id: genId('prj'), name: pm[1].trim(), description: pm[2].trim() });
-    } else {
-      projects.push({ id: genId('prj'), name: t.slice(0, 60), description: t });
+    if (isBullet) {
+      const text = t.replace(/^[-•*▪◦‣]\s+/, '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      if (currentProject) {
+        // Bullet under a named project — extend its description.
+        currentProject.description = (currentProject.description
+          ? currentProject.description + ' '
+          : '') + text;
+      } else {
+        // Bullet with no preceding project name — stands alone.
+        currentProject = { id: genId('prj'), name: text.slice(0, 60), description: text };
+        projects.push(currentProject);
+      }
+      continue;
     }
-  }
-  for (const b of splitBullets(sections.projects.join('\n'))) {
-    const pm = b.match(/^(.+?)\s*[—–|:-]\s*(.+)$/);
-    projects.push(pm
+    // Non-bullet line starts a new project: "Name — description" or plain name.
+    const pm = t.match(/^(.+?)\s*[—–|:-]\s*(.+)$/);
+    currentProject = (pm && pm[1].length <= 60)
       ? { id: genId('prj'), name: pm[1].trim(), description: pm[2].trim() }
-      : { id: genId('prj'), name: b.slice(0, 60), description: b });
+      : { id: genId('prj'), name: t.slice(0, 60), description: '' };
+    projects.push(currentProject);
   }
 
   // --- Certifications ---------------------------------------------------------
