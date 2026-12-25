@@ -1199,3 +1199,476 @@ input[type="file"] {
   padding: 6px 8px;
   margin-top: 5px;
 }
+
+/* ============================================================
+   v3 — new components (palette, JD scan, passes, tracker editor,
+   reminders, vault, Q&A brain, prep, harvest)
+   ============================================================ */
+
+/* ---------- Command palette ---------- */
+
+.palette-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 48px 16px 16px; /* drops below the top on short panels */
+  z-index: 950;
+  animation: fade-in 0.1s ease;
+}
+
+.palette {
+  width: 420px;
+  max-width: 100%;
+  background: #fff;
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.35);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 70px);
+  animation: modal-in 0.12s ease;
+}
+
+.palette-input {
+  border: none;
+  border-bottom: 1px solid var(--slate-200);
+  border-radius: 0;
+  padding: 12px 14px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.palette-input:focus {
+  box-shadow: none;
+  border-color: var(--slate-200);
+}
+
+.palette-list {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  max-height: 320px;
+  padding: 4px;
+}
+
+.palette-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.palette-item.sel { background: var(--blue-bg); }
+
+.palette-item-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  overflow-wrap: break-word;
+}
+
+.palette-item.sel .palette-item-label { color: var(--blue-dark); }
+
+.palette-item-hint {
+  font-size: 10px;
+  color: var(--slate-500);
+  text-align: right;
+  flex: 0 1 auto;
+  max-width: 55%;
+  overflow-wrap: break-word;
+}
+
+.palette-item.disabled { cursor: not-allowed; opacity: 0.55; }
+.palette-item.disabled .palette-item-hint { color: var(--red); font-weight: 600; }
+
+.palette-empty {
+  padding: 18px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--slate-500);
+}
+
+.palette-foot {
+  border-top: 1px solid var(--slate-100);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--slate-400);
+  text-align: right;
+  padding: 5px 10px;
+  letter-spacing: 0.04em;
+}
+
+/* ---------- Rail ⌘K footer button ---------- */
+
+.rail-spacer { flex: 1; }
+
+.rail-kbtn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 8px 2px;
+  margin: 4px 5px 2px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--slate-400);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rail-kbtn svg { width: 15px; height: 15px; }
+.rail-kbtn .rail-label { font-size: 8.5px; font-weight: 700; }
+.rail-kbtn:hover { background: rgba(255, 255, 255, 0.12); color: #e2e8f0; }
+
+/* ---------- Tailor: multi-pass progress ---------- */
+
+.pass-card { padding: 12px; }
+
+.pass-steps { display: flex; flex-direction: column; gap: 8px; }
+
+.pass-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--slate-400);
+}
+
+.pass-dot {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  border-radius: 50%;
+  border: 2px solid var(--slate-300);
+  background: #fff;
+}
+
+.pass-step.active { color: var(--blue-dark); }
+.pass-step.active .pass-dot {
+  border-color: var(--blue);
+  border-top-color: transparent;
+  animation: spin 0.8s linear infinite;
+}
+
+.pass-step.done { color: var(--green); }
+.pass-step.done .pass-dot {
+  border-color: var(--green);
+  background: var(--green);
+}
+
+.pass-report {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+}
+
+.pass-mini {
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--slate-100);
+  color: var(--slate-500);
+}
+
+.pass-mini.done { background: var(--green-soft); color: var(--green); }
+.pass-mini.skipped { background: var(--amber-soft); color: var(--amber); }
+
+/* ---------- Tailor: JD scan strip ---------- */
+
+.jd-scan-card { padding: 11px 12px; }
+
+.jd-scan-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.jd-scan-row:last-child { margin-bottom: 0; }
+
+.jd-scan-key {
+  flex: 0 0 84px;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--slate-500);
+  padding-top: 3px;
+}
+
+.jd-scan-row .chips { flex: 1; min-width: 0; }
+
+.jd-redflags {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  color: var(--slate-600);
+  min-width: 0;
+}
+
+.jd-redflags li { margin-bottom: 2px; }
+.jd-redflag-high { color: var(--red); font-weight: 700; }
+.jd-redflag-medium { color: var(--amber); font-weight: 600; }
+.jd-redflag-low { color: var(--slate-600); }
+
+.jd-dealbreakers { min-width: 0; }
+
+.jd-dealbreaker {
+  background: var(--red-soft);
+  border: 1px solid #fecaca;
+  color: var(--red);
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+  overflow-wrap: break-word;
+}
+
+.jd-dealbreaker:last-child { margin-bottom: 0; }
+
+/* ---------- Tailor: edit card v3 additions ---------- */
+
+.edit-source-chip { max-width: 100%; overflow-wrap: break-word; white-space: normal; }
+
+.edit-verify {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 8px;
+  cursor: help;
+  white-space: nowrap;
+}
+
+.edit-critic-note {
+  margin-top: 6px;
+  border-left: 3px solid var(--violet);
+  background: var(--violet-soft);
+  border-radius: 0 6px 6px 0;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-style: italic;
+  color: #4c1d95;
+  overflow-wrap: break-word;
+}
+
+.edit-critic-tag {
+  display: inline-block;
+  font-style: normal;
+  font-weight: 800;
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  background: var(--violet);
+  color: #fff;
+  border-radius: 4px;
+  padding: 1px 5px;
+  margin-right: 5px;
+}
+
+.btn.is-on {
+  background: var(--blue-soft);
+  border-color: var(--blue);
+  color: var(--blue-dark);
+}
+
+/* ---------- Tracker: reminders + expand editor ---------- */
+
+.reminder-card { padding: 10px 12px; }
+
+.reminder-chip {
+  border: none;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.reminder-follow-up {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.reminder-deadline {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.tracker-editor {
+  border: 1px solid var(--slate-200);
+  border-radius: var(--radius-sm);
+  background: var(--slate-50);
+  padding: 10px;
+  margin-top: 8px;
+}
+
+.tracker-edit-head {
+  font-size: 10.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--slate-500);
+  margin: 10px 0 6px;
+}
+
+.tracker-edit-head:first-child { margin-top: 0; }
+
+/* ---------- Settings: Q&A brain + vault rows ---------- */
+
+.qa-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--slate-100);
+}
+
+.qa-row:last-of-type { border-bottom: none; }
+
+.vault-reveal {
+  border: none;
+  background: transparent;
+  color: var(--blue);
+  font-family: monospace;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+  letter-spacing: 0.03em;
+}
+
+.vault-reveal:hover { text-decoration: underline; }
+
+/* ---------- Prep tab ---------- */
+
+.prep-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--slate-700);
+}
+
+.prep-list li { margin-bottom: 3px; }
+
+.prep-story { padding: 10px 12px; }
+
+.prep-star-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.prep-star-key {
+  flex: 0 0 64px;
+  font-size: 9.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--blue);
+  padding-top: 2px;
+}
+
+.prep-star-val {
+  flex: 1;
+  min-width: 0;
+  color: var(--slate-700);
+  overflow-wrap: break-word;
+}
+
+.prep-note {
+  background: var(--slate-50);
+  border: 1px solid var(--slate-200);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--slate-700);
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+/* ---------- Jobs: harvest scan dots ---------- */
+
+.scan-dots { display: inline-flex; gap: 3px; align-items: center; }
+
+.scan-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--red);
+  display: inline-block;
+}
+
+/* ---------- Dashboard: dealbreaker alert ---------- */
+
+.db-alert { margin: -2px 0 8px; }
+
+.db-alert-chip {
+  border: 1px solid #fecaca;
+  background: var(--red-soft);
+  color: var(--red);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 800;
+  border-radius: 999px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.db-alert-chip:hover { background: #fecaca; }
+
+.db-alert-rules {
+  background: var(--red-soft);
+  border: 1px solid #fecaca;
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+  margin-top: 6px;
+}
+
+.db-alert-rule {
+  font-size: 11px;
+  color: var(--red);
+  font-weight: 600;
+  padding: 2px 0;
+  overflow-wrap: break-word;
+}
+
+/* ---------- v3 responsive ---------- */
+
+@media (max-width: 480px) {
+  .palette-backdrop { padding: 24px 10px 10px; }
+  .palette { max-height: calc(100vh - 40px); }
+  .jd-scan-key { flex: 0 0 70px; }
+}
+
+@media (max-width: 360px) {
+  /* Stack the scan key over its chips instead of side-by-side. */
+  .jd-scan-row { flex-direction: column; gap: 3px; }
+  .jd-scan-key { flex: none; padding-top: 0; }
+  .prep-star-row { flex-direction: column; gap: 1px; }
+  .prep-star-key { flex: none; }
+}

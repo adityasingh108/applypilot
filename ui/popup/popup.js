@@ -4,6 +4,12 @@
    plus the v2 messages:
    GET_TAB_CONTEXT, GET_HISTORY, DELETE_HISTORY_ITEM, CLEAR_HISTORY,
    CLEAR_TAB_CONTEXT
+   plus the v3 messages:
+   GET_VARIANTS, SAVE_VARIANT, DELETE_VARIANT, SET_ACTIVE_VARIANT,
+   GET_PREP_PACK, GET_QA_BANK, SAVE_QA_ENTRY, DELETE_QA_ENTRY,
+   HARVEST_TABS, GENERATE_AND_INJECT, HIGHLIGHT, RECORD_TOGGLE,
+   VAULT_STATUS, VAULT_INIT, VAULT_UNLOCK, VAULT_LOCK, VAULT_ADD_CRED,
+   VAULT_DELETE_CRED, GET_BACKUP, RESTORE_BACKUP, EXPORT_CSV, COMPANION_TEST
 
    Shapes used by this UI (the SW agent is being told to implement these):
      {type:"IMPORT_RESUME_TEXT", text}        -> resp {ok, profile}   (heuristic
@@ -24,14 +30,57 @@
      {type:"GET_HISTORY"}                     -> resp {jobs:[{id, url, applyUrl,
                                                   title, company, site, jdText,
                                                   jdAnalysis, firstSeen, lastSeen,
-                                                  visits}]} (newest first)
+                                                  visits, scan?, jdJsonLd?}]}
      {type:"DELETE_HISTORY_ITEM", id}         -> resp {ok}
      {type:"CLEAR_HISTORY"}                   -> resp {ok}
      {type:"CLEAR_TAB_CONTEXT"}               -> resp {ok}
+     --- v3 ---
+     {type:"GET_VARIANTS"}                    -> resp {variants:[{id,name,hasProfile}],
+                                                  activeVariantId}
+     {type:"SAVE_VARIANT", id, name, profile} -> resp {ok}
+     {type:"DELETE_VARIANT", id}              -> resp {ok} (master undeletable)
+     {type:"SET_ACTIVE_VARIANT", id}          -> resp {ok} (the active variant's
+                                                  profile is what GET_STATE serves)
+     {type:"GET_PREP_PACK", sessionId|historyId} -> resp prep pack
+        {starStories:[{title,situation,task,action,result,sourceBulletId,expId}],
+         technicalQuestions:[], behavioralQuestions:[], recruiterNote,
+         connectionNote(<=300 chars), grounded:true}
+     {type:"GET_QA_BANK"}                     -> resp {entries:[{id,key,label,answer,
+                                                  updatedAt,usageCount}]}
+     {type:"SAVE_QA_ENTRY", entry}            -> resp {ok}
+     {type:"DELETE_QA_ENTRY", id}             -> resp {ok}
+     {type:"HARVEST_TABS"}                    -> resp {results:[{tabId,url,title,jd,
+                                                  analysis,fit,gaps,duplicateOf,scan}],
+                                                  failed:[{tabId,reason}]}
+     {type:"GENERATE_AND_INJECT", sessionId?, format:"docx"}
+                                              -> resp {ok, filename, injectedInto,
+                                                  totalInputs, error?}
+     {type:"HIGHLIGHT", sessionId|null}        -> resp {ok} (null clears highlights)
+     {type:"RECORD_TOGGLE", on}               -> resp {ok}
+     {type:"VAULT_STATUS"}                    -> resp {initialized, unlocked, credentials}
+     {type:"VAULT_INIT", passphrase}         -> resp {ok}
+     {type:"VAULT_UNLOCK", passphrase}        -> resp {ok, credentials}
+     {type:"VAULT_LOCK"}                      -> resp {ok}
+     {type:"VAULT_ADD_CRED", cred}            -> resp {ok, id} (requires unlocked)
+     {type:"VAULT_DELETE_CRED", id}           -> resp {ok}
+     {type:"GET_BACKUP"}                      -> resp full dump {profile, variants,
+                                                  applications, tailorSessions,
+                                                  jobHistory, qaBank, settings,
+                                                  recipes, exportedAt, version}
+     {type:"RESTORE_BACKUP", json}            -> resp {ok, counts:{...}, errors:[...]}
+     {type:"EXPORT_CSV"}                      -> resp {csv}
+     {type:"COMPANION_TEST"}                  -> resp {ok, message}
+     TAILOR resp now also carries: {passes:{extractor,rewriter,critic}, jdScan,
+        engine}; edits carry {source, needsVerification?, criticNote?}
+     SAVE_APPLICATION resp may carry {duplicate:{matchType, match}} — the UI
+        re-sends with force:true after the user confirms.
 
-   Inbound SW broadcast handled by this UI:
+   Inbound SW broadcasts handled by this UI:
      {type:"TAB_UPDATED", tabId, url, job, form} -> stored on ctx.activeTab;
-        if the Dashboard is visible its context card refreshes (v2 contract §4)
+        if the Dashboard is visible its context card refreshes (v2 contract §4).
+        v3: job now also carries `scan` (jd-scanner + dealbreaker result).
+     {type:"OPEN_PALETTE"}   -> opens the command palette (Ctrl+Shift+K command)
+     {type:"RECIPE_SAVED"}   -> teach-mode recipe saved toast
 
    Everything else is exactly the v1 message API from EXTENSION_CONTRACT.md.
    ============================================================================ */
@@ -43,8 +92,10 @@ import { renderAtsTab } from './ats-tab.js';
 import { renderJobsTab } from './jobs-tab.js';
 import { renderTrackerTab } from './tracker-tab.js';
 import { renderHistoryTab } from './history-tab.js';
+import { renderPrepTab } from './prep-tab.js';
 import { renderBuilderTab } from './builder-tab.js';
 import { renderSettingsTab } from './settings-tab.js';
+import { initPalette, openPalette, closePalette } from './palette.js';
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                           */
@@ -57,6 +108,19 @@ const DEFAULT_SETTINGS = {
   autoFillEnabled: true,
   defaultTemplate: 'clean',
   quotaLimit: 3,
+  // v3 additions (SW stores these on the same settings object)
+  activeVariantId: 'master',
+  pausedDomains: [],
+  dealbreakers: {
+    minYoe: null,
+    maxYoe: null,
+    requireRemoteOk: false,
+    targetCities: [],
+    bannedStack: [],
+    maxNoticeDays: null,
+  },
+  companionUrl: '',
+  snapshotEvery: 25,
 };
 
 const TABS = [
@@ -101,6 +165,12 @@ const TABS = [
     label: 'History',
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
     render: renderHistoryTab,
+  },
+  {
+    id: 'prep',
+    label: 'Prep',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="7" x2="15" y2="7"/><line x1="9" y1="11" x2="15" y2="11"/></svg>',
+    render: renderPrepTab,
   },
   {
     id: 'builder',
@@ -285,6 +355,10 @@ async function refreshState({ silent = true } = {}) {
       applications: Array.isArray(resp.applications) ? resp.applications : [],
       settings: { ...DEFAULT_SETTINGS, ...(resp.settings || {}) },
       quotaUsed: Number.isFinite(resp.quotaUsed) ? resp.quotaUsed : 0,
+      // v3 optional extras (older SWs simply leave them undefined)
+      snapshotCount: Number.isFinite(resp.snapshotCount) ? resp.snapshotCount : null,
+      lastSnapshotAt: resp.lastSnapshotAt || null,
+      tailorSessions: resp.tailorSessions || null,
     };
   } catch (e) {
     if (!silent) toast('Could not load state: ' + e.message, 'error');
@@ -413,11 +487,14 @@ const ctx = {
   navigate,           // (tabId) render another tab
   refresh: refreshState,
   showModal,
+  closeModal,
   confirmDialog,
   escapeHtml,
   uid,
   setBusy,
   profilePreviewHtml,
+  openPalette,      // () -> open the command palette (also Ctrl+Shift+K)
+  closePalette,
   get prefill() { return prefill; },
   set prefill(v) { prefill = v; },
   get activeTab() { return tabContext; }, // {tabId, url, job, form, sessionId}
@@ -445,6 +522,21 @@ function renderRail(activeId) {
     btn.addEventListener('click', () => navigate(tab.id));
     rail.appendChild(btn);
   });
+
+  /* v3: ⌘K rail footer button — opens the command palette. */
+  const spacer = document.createElement('div');
+  spacer.className = 'rail-spacer';
+  rail.appendChild(spacer);
+  const kBtn = document.createElement('button');
+  kBtn.className = 'rail-kbtn';
+  kBtn.id = 'rail-palette';
+  kBtn.title = 'Command palette (Ctrl+Shift+K)';
+  kBtn.setAttribute('aria-label', 'Command palette');
+  kBtn.innerHTML =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="16" y1="10" x2="17" y2="10"/></svg>' +
+    '<span class="rail-label">Ctrl K</span>';
+  kBtn.addEventListener('click', () => openPalette());
+  rail.appendChild(kBtn);
 }
 
 function navigate(tabId) {
@@ -502,6 +594,15 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
         };
         refreshDashboardIfVisible();
         break;
+      case 'OPEN_PALETTE':
+        // v3: chrome command "command-palette" (Ctrl+Shift+K) — SW opens the
+        // side panel and broadcasts; the panel shows the palette.
+        openPalette();
+        break;
+      case 'RECIPE_SAVED':
+        // v3: teach-mode recipe stored by the SW.
+        toast('Recipe saved for this site \u2014 auto-fill will replay it next time.', 'success');
+        break;
       default:
         break;
     }
@@ -522,6 +623,8 @@ window.addEventListener('focus', () => {
 async function init() {
   renderRail('dashboard');
   navigate('dashboard');
+  // v3: command palette — Ctrl+Shift+K listener + actions over these tabs.
+  initPalette(ctx, TABS);
   try {
     await refreshState({ silent: true });
   } catch (e) {

@@ -3,6 +3,8 @@
    Greeting, quota widget, pipeline chips, live "Current tab" context card
    (v2 §4/§7: driven by GET_TAB_CONTEXT + TAB_UPDATED), recent applications,
    quick actions.
+   v3: red "Dealbreaker on this page" alert chip on the context card when the
+   active tab's job scan has triggered rules (click to expand them).
 
    Exports:
      renderDashboard(container, ctx)        — full tab render
@@ -159,10 +161,30 @@ function renderContextCard(container, ctx) {
   /* ---------- detected job (+ optional form) ---------- */
   const site = jd.site || job.site || safeHost(jd.url || job.sourceUrl || tc.url) || 'this site';
 
+  /* v3: dealbreaker alert chip — the job context carries `scan` (jd-scanner
+     output spread with a `dealbreakers` triggered-rule array, same shape as
+     the TAILOR response's jdScan). Older builds used `triggered`; read both. */
+  const scan = job.scan || (jd && jd.scan) || null;
+  const triggered = (scan && ((Array.isArray(scan.dealbreakers) && scan.dealbreakers) || (Array.isArray(scan.triggered) && scan.triggered))) || [];
+  const dealbreakerHtml = triggered.length
+    ? '<div class="db-alert" id="ctx-db-alert">' +
+      '  <button class="db-alert-chip" id="ctx-db-toggle">\u26A0\uFE0F Dealbreaker on this page (' + triggered.length + ')</button>' +
+      '  <div class="db-alert-rules" id="ctx-db-rules" style="display:none">' +
+      triggered
+        .map(
+          (t) =>
+            '<div class="db-alert-rule"><b>' + e(t.rule || 'rule') + '</b> \u2014 ' + e(t.message || '') + '</div>'
+        )
+        .join('') +
+      '  </div>' +
+      '</div>'
+    : '';
+
   host.innerHTML =
     '<div class="card">' +
     '  <div class="card-head"><h2 class="card-title">Current tab</h2>' +
     '    <span class="badge badge-blue ctx-site">' + e(site) + '</span></div>' +
+    dealbreakerHtml +
     '  <div class="job-detect">' +
     '    <div class="jd-title">' + e(jd.title || 'Untitled role') + '</div>' +
     '    <div class="job-meta mt-4">' + e(jd.company || 'Unknown company') + '</div>' +
@@ -180,6 +202,14 @@ function renderContextCard(container, ctx) {
       : '') +
     '  </div>' +
     '</div>';
+
+  const dbToggle = host.querySelector('#ctx-db-toggle');
+  if (dbToggle) {
+    dbToggle.addEventListener('click', () => {
+      const rules = host.querySelector('#ctx-db-rules');
+      if (rules) rules.style.display = rules.style.display === 'none' ? '' : 'none';
+    });
+  }
 
   host.querySelector('#ctx-tailor').addEventListener('click', () => {
     ctx.prefill = {

@@ -2,9 +2,27 @@
    ApplyPilot — ui/popup/tailor-tab.js
    JD input (+ optional job title/company/url), TAILOR run, per-edit
    Keep/Dismiss via SET_EDIT_STATUS, live tailored preview, Save to tracker
-   (SAVE_APPLICATION), and export via the contract-addition messages
-   EXPORT_DOCX / EXPORT_PDF.
+   (SAVE_APPLICATION with duplicate confirm), and export via the
+   contract-addition messages EXPORT_DOCX / EXPORT_PDF.
+
+   v3:
+   - Multi-pass progress while tailoring (Extracting -> Rewriting -> Critic
+     reviewing), finalized from resp.passes + resp.engine when done.
+   - JD scan strip rendered FIRST above the edits: must-have chips,
+     nice-to-have chips, red-flags list and dealbreaker alerts (red).
+   - Each edit card gains a source chip ("Matched from: …"), an amber verify
+     flag when needsVerification, and a critic note line when criticNote.
+   - New result buttons: "Attach to this application" (GENERATE_AND_INJECT)
+     and an "Highlight on page" toggle (HIGHLIGHT).
    ============================================================================ */
+
+import { saveApplicationWithDupCheck } from './tracker-tab.js';
+
+const PASS_STEPS = [
+  { key: 'extractor', label: 'Extracting JD' },
+  { key: 'rewriter', label: 'Rewriting bullets' },
+  { key: 'critic', label: 'Critic reviewing' },
+];
 
 export function renderTailorTab(container, ctx) {
   const e = ctx.escapeHtml;
@@ -13,8 +31,12 @@ export function renderTailorTab(container, ctx) {
   const quotaUsed = state.quotaUsed || 0;
   const quotaHit = quotaUsed >= quotaLimit;
 
-  let session = null; // {sessionId, edits, tailoredResume, title, company, url}
+  let session = null; // {sessionId, edits, tailoredResume, title, company, url, jdText, jdScan, passes, engine}
   let resultsHost = null;
+  let highlightOn = false;
+  let attachError = null; // last GENERATE_AND_INJECT error (renders the helper)
+  let progressTimer = null;
+  let progressStep = 0;
 
   /* Consume a prefill coming from the Dashboard "Tailor to this job". */
   const pre = ctx.prefill && ctx.prefill.tab === 'tailor' ? ctx.prefill : null;
@@ -60,7 +82,10 @@ export function renderTailorTab(container, ctx) {
       return;
     }
     const btn = ev.currentTarget;
+    highlightOn = false;
+    attachError = null;
     ctx.setBusy(btn, (async () => {
+      renderProgress(); // v3: multi-pass progress while the pipeline runs
       try {
         const resp = await ctx.sendMessage({ type: 'TAILOR', jdText });
         session = {
@@ -71,6 +96,9 @@ export function renderTailorTab(container, ctx) {
           company: container.querySelector('#jd-company').value.trim(),
           url: container.querySelector('#jd-url').value.trim(),
           jdText,
+          jdScan: resp.jdScan || null,
+          passes: resp.passes || null,
+          engine: resp.engine || null,
         };
         await ctx.refresh();
         renderResults();
@@ -79,9 +107,125 @@ export function renderTailorTab(container, ctx) {
         session = null;
         renderResults();
         ctx.toast('Tailoring failed: ' + err.message, 'error');
+      } finally {
+        stopProgress();
       }
     })());
   });
+
+  /* ---------------- multi-pass progress (v3) ---------------- */
+
+  function renderProgress() {
+    stopProgress();
+    progressStep = 0;
+    resultsHost.innerHTML =
+      '<div class="card pass-card">' +
+      '  <div class="card-head"><h2 class="card-title">Tailoring\u2026</h2>' +
+      '    <span class="tiny muted">multi-pass pipeline</span></div>' +
+      '  <div class="pass-steps">' +
+      PASS_STEPS.map(
+        (s, i) =>
+          '<div class="pass-step" data-pass-step="' + i + '">' +
+          '<span class="pass-dot"></span><span class="pass-label">' + e(s.label) + '</span></div>'
+      ).join('') +
+      '  </div>' +
+      '</div>';
+    updateProgress();
+    progressTimer = setInterval(() => {
+      progressStep = Math.min(progressStep + 1, PASS_STEPS.length - 1);
+      updateProgress();
+    }, 1100);
+  }
+
+  function updateProgress() {
+    resultsHost.querySelectorAll('[data-pass-step]').forEach((el, i) => {
+      el.classList.toggle('active', i === progressStep);
+      el.classList.toggle('done', i < progressStep);
+    });
+  }
+
+  function stopProgress() {
+    if (progressTimer) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
+  }
+
+  /** Final pass report rendered above the results once the resp lands. */
+  function passReportHtml() {
+    if (!session || !session.passes) return '';
+    const engine =
+      session.engine === 'llm' ? 'LLM pipeline' : session.engine === 'local' ? 'Local engine' : '';
+    const steps = PASS_STEPS.map((s) => {
+      const ok = session.passes ? session.passes[s.key] : null;
+      const cls = ok === true ? 'done' : ok === false ? 'skipped' : 'unknown';
+      const mark = ok === true ? '\u2713' : ok === false ? '\u2013' : '?';
+      const note = ok === true ? '' : ok === false ? ' (fell back)' : '';
+      return (
+        '<span class="pass-mini ' + cls + '" title="' + e(s.label + note) + '">' +
+        e(s.label.split(' ')[0]) + ' ' + mark + '</span>'
+      );
+    }).join('');
+    return (
+      '<div class="pass-report">' + steps +
+      (engine ? '<span class="badge badge-gray">' + e(engine) + '</span>' : '') +
+      '</div>'
+    );
+  }
+
+  /* ---------------- JD scan strip (v3) ---------------- */
+
+  function jdScanHtml(scan) {
+    if (!scan) return '';
+    const mustHaves = scan.mustHaves || [];
+    const niceToHaves = scan.niceToHaves || [];
+    const redFlags = scan.redFlags || [];
+    const triggered = scan.triggered || scan.dealbreakers || [];
+    const misc = [];
+    if (scan.staleRepost) misc.push('Possible stale/reposted listing');
+    if (scan.vaguePay) misc.push('Vague or missing pay');
+    if (Array.isArray(scan.visaFlags) && scan.visaFlags.length) misc.push('Visa/immigration caveats');
+    if (scan.seniorityMismatch) misc.push('Seniority mismatch vs your profile');
+
+    if (!mustHaves.length && !niceToHaves.length && !redFlags.length && !triggered.length && !misc.length) {
+      return '';
+    }
+
+    return (
+      '<div class="card jd-scan-card">' +
+      '  <div class="card-head"><h2 class="card-title">JD scan</h2>' +
+      '    <span class="tiny muted">read the posting before you spend time on it</span></div>' +
+
+      (mustHaves.length
+        ? '<div class="jd-scan-row"><span class="jd-scan-key">Must-haves</span><div class="chips">' +
+          mustHaves.map((m) => '<span class="chip">' + e(m) + '</span>').join('') + '</div></div>'
+        : '') +
+      (niceToHaves.length
+        ? '<div class="jd-scan-row"><span class="jd-scan-key">Nice-to-haves</span><div class="chips">' +
+          niceToHaves.map((m) => '<span class="chip chip-plain">' + e(m) + '</span>').join('') + '</div></div>'
+        : '') +
+      (redFlags.length
+        ? '<div class="jd-scan-row"><span class="jd-scan-key">Red flags</span><ul class="jd-redflags">' +
+          redFlags
+            .map(
+              (r) =>
+                '<li class="jd-redflag-' + e(r.severity || 'low') + '">' + e(r.message || String(r)) + '</li>'
+            )
+            .join('') +
+          '</ul></div>'
+        : '') +
+      (triggered.length
+        ? '<div class="jd-scan-row"><span class="jd-scan-key">Dealbreakers</span><div class="jd-dealbreakers">' +
+          triggered.map((t) => '<div class="jd-dealbreaker">\u274C ' + e(t.message || t.rule || '') + '</div>').join('') +
+          '</div></div>'
+        : '') +
+      (misc.length
+        ? '<div class="jd-scan-row"><span class="jd-scan-key">Also noted</span><div class="chips">' +
+          misc.map((m) => '<span class="chip chip-plain">' + e(m) + '</span>').join('') + '</div></div>'
+        : '') +
+      '</div>'
+    );
+  }
 
   /* ---------------- results rendering ---------------- */
 
@@ -95,6 +239,22 @@ export function renderTailorTab(container, ctx) {
     }
   }
 
+  /** "Matched from: Backend Intern · bullet #2" from edit.source. */
+  function sourceChipHtml(ed) {
+    const src = ed.source;
+    if (!src) return '';
+    let label = '';
+    if (src.ref) label = src.ref;
+    else if (src.kind === 'skills') label = 'your skills list';
+    else if (src.kind === 'summary') label = 'your summary';
+    else if (src.kind === 'project') label = 'a project';
+    else if (src.kind === 'certification') label = 'a certification';
+    else if (src.kind === 'bullet') label = 'a resume bullet';
+    else if (typeof src === 'string') label = src;
+    if (!label) return '';
+    return '<span class="badge badge-gray edit-source-chip" title="Grounding \u2014 where this edit came from">Matched from: ' + e(label) + '</span>';
+  }
+
   function renderResults() {
     if (!session) {
       results.innerHTML =
@@ -106,6 +266,10 @@ export function renderTailorTab(container, ctx) {
 
     const headerBits = [session.title, session.company].filter(Boolean).join(' \u00B7 ');
     results.innerHTML =
+      /* v3: JD scan strip FIRST — above the action row and the edits. */
+      jdScanHtml(session.jdScan) +
+      passReportHtml() +
+
       '<div class="card">' +
       '  <div class="card-head">' +
       '    <h2 class="card-title">Tailored version</h2>' +
@@ -114,9 +278,17 @@ export function renderTailorTab(container, ctx) {
       '  <div class="row" style="flex-wrap:wrap;gap:6px">' +
       '    <button class="btn btn-primary btn-sm" id="tailor-save-app">Save to tracker</button>' +
       '    <button class="btn btn-outline btn-sm" id="tailor-autofill">Auto-fill on this page</button>' +
+      '    <button class="btn btn-outline btn-sm" id="tailor-attach" title="Generate a .docx and inject it into the application file input">\uD83D\uDCCE Attach to this application</button>' +
+      '    <button class="btn btn-outline btn-sm' + (highlightOn ? ' is-on' : '') + '" id="tailor-highlight" title="Highlight JD phrases you match (green) or miss (red) on the page">\uD83D\uDD0D ' + (highlightOn ? 'Clear highlights' : 'Highlight on page') + '</button>' +
       '    <button class="btn btn-outline btn-sm" id="tailor-export-docx">Download .docx</button>' +
       '    <button class="btn btn-outline btn-sm" id="tailor-export-pdf">Export PDF</button>' +
       '  </div>' +
+      (attachError
+        ? '<div class="warn-banner mt-8" id="tailor-attach-helper">\u26A0\uFE0F <span><b>Could not attach on this page.</b> ' +
+          e(attachError) + '<br>Download instead \u2014 this file matches ' +
+          e(session.company || 'this company') + ' ' + e(session.title || 'this role') + ': ' +
+          '<a class="inline-link" id="tailor-attach-download">Download .docx</a></span></div>'
+        : '') +
       '  <div class="hint">Keeping or dismissing an edit updates the tailored resume live in the SW.</div>' +
       '</div>' +
 
@@ -145,12 +317,24 @@ export function renderTailorTab(container, ctx) {
     results.querySelector('#tailor-autofill').addEventListener('click', (ev) =>
       onAutoFill(ev.currentTarget, { type: 'AUTOFILL_START', sessionId: session.sessionId })
     );
+    results.querySelector('#tailor-attach').addEventListener('click', (ev) =>
+      onAttach(ev.currentTarget)
+    );
+    results.querySelector('#tailor-highlight').addEventListener('click', (ev) =>
+      onHighlightToggle(ev.currentTarget)
+    );
     results.querySelector('#tailor-export-docx').addEventListener('click', (ev) =>
       onExport(ev.currentTarget, { type: 'EXPORT_DOCX', sessionId: session.sessionId })
     );
     results.querySelector('#tailor-export-pdf').addEventListener('click', (ev) =>
       onExport(ev.currentTarget, { type: 'EXPORT_PDF', sessionId: session.sessionId })
     );
+    const attachDownload = results.querySelector('#tailor-attach-download');
+    if (attachDownload) {
+      attachDownload.addEventListener('click', (ev) =>
+        onExport(ev.currentTarget, { type: 'EXPORT_DOCX', sessionId: session.sessionId })
+      );
+    }
   }
 
   function renderEditCard(ed, i) {
@@ -175,13 +359,20 @@ export function renderTailorTab(container, ctx) {
       '<div class="' + cardClass + '" data-edit="' + i + '">' +
       '  <div class="row">' +
       '    <span class="badge badge-type ' + editBadgeClass(ed.type) + '">' + e(ed.type || 'edit') + '</span>' +
+      (ed.needsVerification
+        ? '<span class="edit-verify" title="Metric not found in your original resume \u2014 confirm it\u2019s real before keeping">\u26A0\uFE0F verify</span>'
+        : '') +
       '    <div class="row" style="gap:6px">' + actions + '</div>' +
       '  </div>' +
+      '  <div class="mt-4">' + sourceChipHtml(ed) + '</div>' +
       '  <div class="edit-line">' +
       (ed.oldText ? '<div class="edit-old">' + e(ed.oldText) + '</div>' : '') +
       (ed.oldText ? '<div class="tiny muted" style="margin:1px 0">\u2193 becomes</div>' : '<div class="tiny muted" style="margin:2px 0">\u2795 new addition</div>') +
       '<div class="edit-new">' + e(ed.newText || '') + '</div>' +
       '  </div>' +
+      (ed.criticNote
+        ? '<div class="edit-critic-note"><span class="edit-critic-tag">Critic</span>' + e(ed.criticNote) + '</div>'
+        : '') +
       '</div>'
     );
   }
@@ -206,23 +397,16 @@ export function renderTailorTab(container, ctx) {
   async function onSaveToTracker(ev) {
     const btn = ev.currentTarget;
     ctx.setBusy(btn, (async () => {
-      try {
-        await ctx.sendMessage({
-          type: 'SAVE_APPLICATION',
-          app: {
-            sessionId: session.sessionId,
-            company: session.company || 'Unknown company',
-            title: session.title || 'Tailored role',
-            url: session.url || '',
-            date: new Date().toISOString().slice(0, 10),
-            status: 'saved',
-          },
-        });
-        await ctx.refresh();
-        ctx.toast('Saved to your tracker (status: saved).', 'success');
-      } catch (err) {
-        ctx.toast('Could not save to tracker: ' + err.message, 'error');
-      }
+      const res = await saveApplicationWithDupCheck(ctx, {
+        sessionId: session.sessionId,
+        company: session.company || 'Unknown company',
+        title: session.title || 'Tailored role',
+        url: session.url || '',
+        date: new Date().toISOString().slice(0, 10),
+        status: 'saved',
+      });
+      await ctx.refresh();
+      if (res.saved) ctx.toast('Saved to your tracker (status: saved).', 'success');
     })());
   }
 
@@ -233,6 +417,55 @@ export function renderTailorTab(container, ctx) {
         ctx.toast('Export requested \u2014 check your downloads.', 'success');
       } catch (err) {
         ctx.toast('Export failed: ' + err.message, 'error');
+      }
+    })());
+  }
+
+  /* v3: build the tailored .docx and inject it into the application's file
+     input (GENERATE_AND_INJECT). On error, show the "download instead"
+     helper that links to the existing EXPORT_DOCX flow. */
+  async function onAttach(btn) {
+    attachError = null;
+    ctx.setBusy(btn, (async () => {
+      try {
+        const resp = await ctx.sendMessage({
+          type: 'GENERATE_AND_INJECT',
+          sessionId: session.sessionId,
+          format: 'docx',
+        });
+        if (!resp || resp.ok === false) {
+          throw new Error((resp && resp.error) || 'the page did not accept the file');
+        }
+        ctx.toast(
+          'Attached ' + (resp.filename || 'resume') + ' to ' + (resp.injectedInto || 'the upload field') +
+          (resp.totalInputs ? ' (' + resp.totalInputs + ' input' + (resp.totalInputs === 1 ? '' : 's') + ' found)' : ''),
+          'success',
+          6000
+        );
+      } catch (err) {
+        attachError = err.message;
+        ctx.toast('Attach failed: ' + err.message, 'error', 6000);
+      }
+      renderResults();
+    })());
+  }
+
+  /* v3: highlight matched/missing JD phrases on the page (HIGHLIGHT). */
+  async function onHighlightToggle(btn) {
+    ctx.setBusy(btn, (async () => {
+      try {
+        await ctx.sendMessage({
+          type: 'HIGHLIGHT',
+          sessionId: highlightOn ? null : session.sessionId, // null clears
+        });
+        highlightOn = !highlightOn;
+        renderResults();
+        ctx.toast(
+          highlightOn ? 'JD highlights on \u2014 green = matched, red = missing.' : 'Highlights cleared.',
+          'success'
+        );
+      } catch (err) {
+        ctx.toast('Highlight failed: ' + err.message, 'error');
       }
     })());
   }

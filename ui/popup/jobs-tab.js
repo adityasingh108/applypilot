@@ -3,6 +3,12 @@
    Demo job feed (clearly labeled — no live backend). Client-side fit badge:
    Jaccard-style overlap between each job's required skills and the loaded
    profile's skills, plus a gap list and sorting.
+
+   v3: "Harvest All Open Tabs" — HARVEST_TABS scans every open tab for job
+   postings, scores fit against the active variant, dedupes against your
+   tracker/history and runs the JD scan. The ranked results (fit% badge, gap
+   chips, "Already tracked" badge, scan red-flag dots) replace the demo feed
+   while shown; a link toggles back to the demo feed.
    ============================================================================ */
 
 const DEMO_JOBS = [
@@ -40,14 +46,28 @@ export function renderJobsTab(container, ctx) {
   let jobs = DEMO_JOBS.slice();
   const hasProfile = !!(ctx.state.profile && ctx.state.profile.skills && ctx.state.profile.skills.length);
 
+  /* v3 harvest state */
+  let harvest = null; // {results, failed} | null (null = demo feed mode)
+
+  /* Consume a prefill from the command palette ("Harvest all open tabs"). */
+  const pre = ctx.prefill && ctx.prefill.tab === 'jobs' ? ctx.prefill : null;
+  if (pre) ctx.prefill = null;
+  const autoHarvest = !!(pre && pre.action === 'harvest');
+
   container.innerHTML =
     '<h1>Jobs</h1>' +
-    '<p class="subtitle">Browse the demo feed and see how each role matches your skills.</p>' +
-
-    '<div class="demo-banner">\uD83D\uDD17 Demo feed \u2014 connect a job API in ' +
-    '<a class="inline-link" id="jobs-goto-settings">Settings</a> to pull live listings.</div>' +
+    '<p class="subtitle">Scan your open tabs for real postings, or browse the demo feed.</p>' +
 
     '<div class="card">' +
+    '  <div class="row-start" style="gap:10px">' +
+    '    <button class="btn btn-primary" id="jobs-harvest">\uD83D\uDCE6 Harvest All Open Tabs</button>' +
+    '    <span class="tiny muted" id="jobs-harvest-note">scans every open tab \u2014 ranked by fit, duplicates flagged</span>' +
+    '  </div>' +
+    '</div>' +
+
+    '<div id="jobs-mode-banner"></div>' +
+
+    '<div class="card mt-8">' +
     '  <div class="row">' +
     (hasProfile
       ? '<span class="small"><b>' + ctx.state.profile.skills.length + '</b> skills loaded from your profile \u2014 fit badges are live.</span>'
@@ -66,10 +86,9 @@ export function renderJobsTab(container, ctx) {
     '<div id="jobs-list" class="stack mt-8"></div>';
 
   const list = container.querySelector('#jobs-list');
-  const settingsLink = container.querySelector('#jobs-goto-settings');
+  const bannerHost = container.querySelector('#jobs-mode-banner');
   const resumeLink = container.querySelector('#jobs-goto-resume');
   const dashLink = container.querySelector('#jobs-goto-dash');
-  settingsLink.addEventListener('click', () => ctx.navigate('settings'));
   if (resumeLink) resumeLink.addEventListener('click', () => ctx.navigate('resume'));
   dashLink.addEventListener('click', () => ctx.navigate('dashboard'));
 
@@ -77,6 +96,8 @@ export function renderJobsTab(container, ctx) {
     sortMode = ev.target.value;
     renderList();
   });
+
+  /* ---------------- demo feed ---------------- */
 
   function jobCard(job) {
     const fit = hasProfile ? computeFit(job.skills, ctx.state.profile.skills) : null;
@@ -107,11 +128,190 @@ export function renderJobsTab(container, ctx) {
     );
   }
 
-  function renderList() {
+  function renderDemoList() {
     const withFit = jobs.map((job) => ({ job, fit: hasProfile ? computeFit(job.skills, ctx.state.profile.skills) : null }));
     withFit.sort((a, b) => (sortMode === 'best' && hasProfile ? b.fit.fit - a.fit.fit : a.job.postedDays - b.job.postedDays));
     list.innerHTML = withFit.map(({ job }) => jobCard(job)).join('');
   }
 
+  /* ---------------- harvest results (v3) ---------------- */
+
+  async function runHarvest() {
+    const btn = container.querySelector('#jobs-harvest');
+    await ctx.setBusy(btn, (async () => {
+      list.innerHTML = '<div class="loading-view">Scanning your open tabs\u2026 (up to 30, no focus stealing)</div>';
+      try {
+        const resp = await ctx.sendMessage({ type: 'HARVEST_TABS' });
+        harvest = {
+          results: (resp && resp.results) || [],
+          failed: (resp && resp.failed) || [],
+        };
+        renderMode();
+        renderList();
+        const n = harvest.results.length;
+        ctx.toast(
+          n
+            ? 'Harvested ' + n + ' job posting' + (n === 1 ? '' : 's') + ' from your open tabs.'
+            : 'No job postings found in your open tabs.',
+          n ? 'success' : 'info',
+          5000
+        );
+      } catch (err) {
+        harvest = null;
+        renderMode();
+        renderDemoList();
+        ctx.toast('Harvest failed: ' + err.message, 'error');
+      }
+    })());
+  }
+
+  function renderMode() {
+    if (!harvest) {
+      bannerHost.innerHTML =
+        '<div class="demo-banner mt-8">\uD83D\uDD17 Demo feed \u2014 connect a job API in ' +
+        '<a class="inline-link" id="jobs-goto-settings">Settings</a> to pull live listings.</div>';
+      const settingsLink = bannerHost.querySelector('#jobs-goto-settings');
+      if (settingsLink) settingsLink.addEventListener('click', () => ctx.navigate('settings'));
+      return;
+    }
+    bannerHost.innerHTML =
+      '<div class="demo-banner mt-8">\uD83D\uDCE6 Harvested from your open tabs \u2014 ranked by fit against your profile. ' +
+      '<a class="inline-link" id="jobs-back-demo">Back to demo feed</a></div>';
+    const back = bannerHost.querySelector('#jobs-back-demo');
+    back.addEventListener('click', () => {
+      harvest = null;
+      renderMode();
+      renderList();
+    });
+  }
+
+  function harvestCard(r) {
+    const jd = r.jd || {};
+    const title = r.title || jd.title || 'Untitled role';
+    const company = (jd && jd.company) || hostOf(r.url);
+    const fitNum = Math.max(0, Math.min(100, Math.round(Number(r.fit) || 0)));
+    const fitCls = fitNum >= 60 ? 'fit-strong' : fitNum >= 35 ? 'fit-mid' : 'fit-low';
+    const gaps = Array.isArray(r.gaps) ? r.gaps : [];
+    const scan = r.scan || {};
+    const redFlags = Array.isArray(scan.redFlags) ? scan.redFlags : [];
+    const dup = r.duplicateOf
+      ? '<span class="badge badge-amber" title="Already in your tracker or history">Already tracked</span>'
+      : '';
+
+    const flagDots = redFlags.length
+      ? '<span class="scan-dots" title="' +
+        e(redFlags.map((f) => f.message || String(f)).join('\n')) + '">' +
+        redFlags.map(() => '<span class="scan-dot"></span>').join('') +
+        '</span> <span class="tiny" style="color:var(--red)">' + redFlags.length + ' red flag' + (redFlags.length === 1 ? '' : 's') + '</span>'
+      : '';
+
+    return (
+      '<div class="card job-card" data-harvest="' + e(String(r.tabId)) + '">' +
+      '  <div class="row" style="align-items:flex-start">' +
+      '    <div style="min-width:0">' +
+      '      <h3 class="job-title">' + e(title) + '</h3>' +
+      '      <div class="job-co">' + e(company) + '</div>' +
+      '      <div class="job-meta">' + e(hostOf(r.url) || '') + (jd.location ? ' \u00B7 ' + e(jd.location) : '') + '</div>' +
+      '    </div>' +
+      '    <span class="fit-badge ' + fitCls + '">' + fitNum + '% fit</span>' +
+      '  </div>' +
+      '  <div class="row mt-4" style="gap:6px">' + dup + flagDots + '</div>' +
+      (gaps.length
+        ? '<div class="chips mt-8">' + gaps.map((g) => '<span class="chip chip-plain" title="Skill gap">' + e(g) + '</span>').join('') + '</div>'
+        : '<div class="gaps"><b style="color:var(--green)">No skill gaps \u2713</b></div>') +
+      '  <div class="row mt-8" style="gap:6px">' +
+      (r.url
+        ? '<a class="btn btn-outline btn-sm" href="' + e(r.url) + '" target="_blank" rel="noopener noreferrer">Open</a>'
+        : '<span class="btn btn-outline btn-sm hist-apply-disabled" role="button" aria-disabled="true" title="No URL for this tab">Open</span>') +
+      '    <button class="btn btn-primary btn-sm" data-hact="tailor">Tailor</button>' +
+      '    <button class="btn btn-outline btn-sm" data-hact="track">Track</button>' +
+      '  </div>' +
+      '</div>'
+    );
+  }
+
+  function wireHarvestCards() {
+    harvest.results.forEach((r) => {
+      const card = list.querySelector('[data-harvest="' + r.tabId + '"]');
+      if (!card) return;
+      const jd = r.jd || {};
+      const tailorBtn = card.querySelector('[data-hact="tailor"]');
+      if (tailorBtn) {
+        tailorBtn.addEventListener('click', () => {
+          ctx.prefill = {
+            tab: 'tailor',
+            jdText: jd.text || '',
+            title: jd.title || r.title || '',
+            company: jd.company || '',
+            url: r.url || '',
+          };
+          ctx.navigate('tailor');
+          if (!jd.text) ctx.toast('Prefilled from the harvest \u2014 paste the JD text to tailor.', 'info', 5000);
+        });
+      }
+      const trackBtn = card.querySelector('[data-hact="track"]');
+      if (trackBtn) {
+        trackBtn.addEventListener('click', (ev) =>
+          ctx.setBusy(ev.currentTarget, (async () => {
+            const res = await saveTracked({
+              company: jd.company || 'Unknown company',
+              title: jd.title || r.title || 'Untitled role',
+              url: r.url || '',
+              date: new Date().toISOString().slice(0, 10),
+              status: 'saved',
+            });
+            if (res.saved) {
+              r.duplicateOf = r.duplicateOf || { company: jd.company, title: jd.title };
+              renderList();
+            }
+          })())
+        );
+      }
+    });
+  }
+
+  async function saveTracked(app) {
+    const { saveApplicationWithDupCheck } = await import('./tracker-tab.js');
+    const res = await saveApplicationWithDupCheck(ctx, app);
+    await ctx.refresh();
+    return res;
+  }
+
+  function renderHarvestList() {
+    const ranked = harvest.results.slice().sort((a, b) => (Number(b.fit) || 0) - (Number(a.fit) || 0));
+    if (!ranked.length) {
+      list.innerHTML =
+        '<div class="empty"><span class="empty-emoji">\uD83D\uDD0E</span>' +
+        '<div class="empty-title">No job postings in your open tabs</div>' +
+        '<div class="empty-sub">Open a few job postings in other tabs and press \u201CHarvest All Open Tabs\u201D again.</div></div>';
+    } else {
+      list.innerHTML = ranked.map((r) => harvestCard(r)).join('');
+      wireHarvestCards();
+    }
+    if (harvest.failed.length) {
+      list.innerHTML +=
+        '<div class="card mt-8"><div class="tiny muted">' + harvest.failed.length + ' tab' +
+        (harvest.failed.length === 1 ? '' : 's') + ' skipped: ' +
+        e(harvest.failed.map((f) => f.reason || 'unavailable').join(', ')) + '</div></div>';
+    }
+  }
+
+  function renderList() {
+    if (harvest) renderHarvestList();
+    else renderDemoList();
+  }
+
+  container.querySelector('#jobs-harvest').addEventListener('click', runHarvest);
+
+  renderMode();
   renderList();
+  if (autoHarvest) runHarvest();
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch (_) {
+    return '';
+  }
 }

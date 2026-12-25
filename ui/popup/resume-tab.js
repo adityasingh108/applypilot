@@ -5,6 +5,12 @@
    projects, certifications) and SAVE_PROFILE.
    Text imports go through the contract-addition message IMPORT_RESUME_TEXT so
    the heuristic parse happens in core via the SW.
+   v3: file import accepts .pdf/.docx/.txt/.md/.json — the panel reads the
+   file into a Uint8Array and calls core/file-import.js parseResumeFile
+   directly (pure ES module, panel-safe), shows the warnings list + a
+   parsed-preview confirm-overwrite dialog, then SAVE_PROFILE. Plus a resume
+   VARIANT manager (GET_VARIANTS / SET_ACTIVE_VARIANT / SAVE_VARIANT /
+   DELETE_VARIANT) — the active variant is what gets edited and saved.
    ============================================================================ */
 
 /** Realistic demo profile (also used by the Builder tab thumbnails). */
@@ -103,6 +109,16 @@ export function renderResumeTab(container, ctx) {
   let draft = ctx.state.profile ? clone(ctx.state.profile) : emptyProfile();
   const hasProfile = !!ctx.state.profile;
 
+  /* v3 variant state: variants = [{id,name,hasProfile}] | null (unavailable),
+     activeVariantId = current variant id (default 'master'). */
+  let variants = null;
+  let activeVariantId = (ctx.state.settings && ctx.state.settings.activeVariantId) || 'master';
+
+  function activeVariantName() {
+    const v = (variants || []).find((x) => x.id === activeVariantId);
+    return v ? v.name : '';
+  }
+
   container.innerHTML =
     '<h1>Resume</h1>' +
     '<p class="subtitle">Import once, tailor everywhere. Everything stays on your machine.</p>' +
@@ -125,6 +141,9 @@ export function renderResumeTab(container, ctx) {
     '  </div>' +
     '  <div id="import-panel" class="mt-8"></div>' +
     '</div>' +
+
+    /* ---------- variant manager (v3) ---------- */
+    '<div id="variant-card"></div>' +
 
     /* ---------- editor ---------- */
     '<div class="section-title">Profile editor</div>' +
@@ -149,8 +168,8 @@ export function renderResumeTab(container, ctx) {
       panel.querySelector('#import-text-btn').addEventListener('click', () => importFromText(panel.querySelector('#import-text').value));
     } else if (mode === 'file') {
       panel.innerHTML =
-        '<input type="file" id="import-file" accept=".txt,.md,.json">' +
-        '<div class="hint">.txt / .md = raw resume text \u00B7 .json = a full ApplyPilot profile object.</div>' +
+        '<input type="file" id="import-file" accept=".pdf,.docx,.txt,.md,.json">' +
+        '<div class="hint">.pdf / .docx / .txt / .md / .json \u2014 parsed locally in this panel by core/file-import.js.</div>' +
         '<div class="hint">File never leaves your browser \u2014 it is read locally with FileReader.</div>';
       panel.querySelector('#import-file').addEventListener('change', (ev) => importFromFile(ev.target.files && ev.target.files[0]));
     } else {
@@ -204,47 +223,142 @@ export function renderResumeTab(container, ctx) {
     const name = file.name.toLowerCase();
     const reader = new FileReader();
     reader.onerror = () => ctx.toast('Could not read that file.', 'error');
-    reader.onload = async () => {
-      const raw = String(reader.result || '');
+    reader.onload = () => {
+      const buffer = reader.result;
       if (name.endsWith('.json')) {
+        // A JSON profile object is parsed inline (no core extraction needed).
         let parsed;
         try {
-          parsed = JSON.parse(raw);
+          parsed = JSON.parse(new TextDecoder().decode(buffer));
         } catch (err) {
           ctx.toast('Invalid JSON: ' + err.message, 'error');
           return;
         }
-        if (!(await confirmOverwrite())) return;
-        try {
-          await ctx.sendMessage({ type: 'SAVE_PROFILE', profile: parsed });
-          draft = parsed;
-          await ctx.refresh();
-          renderEditor();
-          ctx.toast('Profile JSON imported.', 'success');
-        } catch (err) {
-          ctx.toast('Import failed: ' + err.message, 'error');
-        }
-      } else if (name.endsWith('.txt') || name.endsWith('.md')) {
-        if (!raw.trim()) {
-          ctx.toast('That file is empty.', 'error');
-          return;
-        }
-        if (!(await confirmOverwrite())) return;
-        try {
-          const resp = await ctx.sendMessage({ type: 'IMPORT_RESUME_TEXT', text: raw }); // contract addition
-          if (!resp || !resp.profile) throw new Error('The parser returned no profile.');
-          draft = resp.profile;
-          await ctx.refresh();
-          renderEditor();
-          ctx.toast('Resume imported from ' + file.name + '.', 'success');
-        } catch (err) {
-          ctx.toast('Import failed: ' + err.message, 'error');
-        }
-      } else {
-        ctx.toast('Unsupported file type \u2014 use .txt, .md or .json.', 'error');
+        confirmParsedFile(file, { profile: parsed, warnings: [] });
+        return;
       }
+      // .pdf / .docx / .txt / .md → core/file-import.js (pure, panel-safe).
+      importParsedFile(file, new Uint8Array(buffer));
     };
-    reader.readAsText(file);
+    if (name.endsWith('.json')) reader.readAsText(file);
+    else reader.readAsArrayBuffer(file);
+  }
+
+  /** Parse a resume file with core/file-import.js parseResumeFile(uint8, filename)
+   *  directly in the panel (v3). Falls back to the IMPORT_RESUME_TEXT message
+   *  path for text files if the core module is unavailable in this build. */
+  async function importParsedFile(file, uint8) {
+    let mod = null;
+    try {
+      mod = await import('../../core/file-import.js');
+    } catch (_) {
+      mod = null;
+    }
+    if (mod && typeof mod.parseResumeFile === 'function') {
+      try {
+        const result = mod.parseResumeFile(uint8, file.name);
+        confirmParsedFile(file, {
+          profile: result && result.profile,
+          warnings: (result && result.warnings) || [],
+        });
+      } catch (err) {
+        ctx.toast('Could not parse ' + file.name + ': ' + err.message, 'error');
+      }
+      return;
+    }
+    // Fallback: raw text via the SW's heuristic parser.
+    if (/\.(txt|md)$/.test(file.name.toLowerCase())) {
+      const raw = new TextDecoder().decode(uint8);
+      if (!raw.trim()) {
+        ctx.toast('That file is empty.', 'error');
+        return;
+      }
+      if (!(await confirmOverwrite())) return;
+      try {
+        const resp = await ctx.sendMessage({ type: 'IMPORT_RESUME_TEXT', text: raw }); // contract addition
+        if (!resp || !resp.profile) throw new Error('The parser returned no profile.');
+        draft = resp.profile;
+        await ctx.refresh();
+        renderEditor();
+        ctx.toast('Resume imported from ' + file.name + '.', 'success');
+      } catch (err) {
+        ctx.toast('Import failed: ' + err.message, 'error');
+      }
+      return;
+    }
+    ctx.toast('This build cannot parse .' + (file.name.split('.').pop() || '?') + ' files \u2014 use .txt, .md or .json.', 'error');
+  }
+
+  /** Warnings list + parsed preview + confirm-overwrite, then SAVE_PROFILE. */
+  async function confirmParsedFile(file, result) {
+    const parsed = result && result.profile;
+    const warnings = (result && result.warnings) || [];
+    const isEmpty =
+      !parsed || !(parsed.experience || []).length || !((parsed.basics || {}).name || '');
+
+    if (isEmpty) {
+      const list = warnings.length
+        ? '<ul class="prep-list mt-4">' + warnings.map((w) => '<li>' + e(w) + '</li>').join('') + '</ul>'
+        : '';
+      ctx.showModal({
+        title: 'Could not read ' + e(file.name),
+        bodyHTML:
+          '<p>No usable resume content was extracted from this file.</p>' +
+          (list ? '<p><b>Details from the parser:</b></p>' + list : ''),
+        actions: [{ label: 'OK', kind: 'primary' }],
+      });
+      return;
+    }
+
+    const b = parsed.basics || {};
+    const counts = [
+      (parsed.experience || []).length + ' role' + ((parsed.experience || []).length === 1 ? '' : 's'),
+      (parsed.skills || []).length + ' skills',
+      (parsed.education || []).length + ' education',
+      (parsed.projects || []).length + ' projects',
+    ].join(' \u00B7 ');
+
+    let body =
+      '<p><b>' + e(b.name || 'Parsed resume') + '</b>' +
+      ([b.email, b.location].filter(Boolean).length ? ' \u00B7 ' + e([b.email, b.location].filter(Boolean).join(' \u00B7 ')) : '') +
+      '</p><p class="tiny muted">' + e(counts) + '</p>';
+    if (warnings.length) {
+      body +=
+        '<p style="margin-top:8px"><b>Parser warnings (' + warnings.length + '):</b></p>' +
+        '<ul class="prep-list mt-4">' + warnings.slice(0, 8).map((w) => '<li>' + e(w) + '</li>').join('') + '</ul>' +
+        (warnings.length > 8 ? '<p class="tiny muted">+' + (warnings.length - 8) + ' more\u2026</p>' : '');
+    }
+    if (ctx.state.profile) {
+      body +=
+        '<p style="margin-top:8px">Importing replaces the profile currently loaded (' +
+        e((ctx.state.profile.basics || {}).name || 'untitled') +
+        (activeVariantId && activeVariantId !== 'master' ? ' \u2014 into the <b>' + e(activeVariantName() || 'current variant') + '</b> variant' : '') +
+        ').</p>';
+    }
+
+    const go = await ctx.confirmDialog({
+      title: 'Import ' + file.name + '?',
+      messageHTML: body,
+      confirmLabel: 'Import & overwrite',
+      danger: true,
+    });
+    if (!go) return;
+
+    try {
+      await ctx.sendMessage({ type: 'SAVE_PROFILE', profile: parsed });
+      draft = clone(parsed);
+      await ctx.refresh();
+      renderEditor();
+      ctx.toast(
+        warnings.length
+          ? 'Resume imported with ' + warnings.length + ' parser warning' + (warnings.length === 1 ? '' : 's') + ' \u2014 review the sections below.'
+          : 'Resume imported.',
+        'success',
+        warnings.length ? 6000 : undefined
+      );
+    } catch (err) {
+      ctx.toast('Import failed: ' + err.message, 'error');
+    }
   }
 
   async function importDemo() {
@@ -269,6 +383,172 @@ export function renderResumeTab(container, ctx) {
       renderImportPanel();
     });
   });
+
+  /* ================= variant manager (v3) ================= */
+
+  async function loadVariants() {
+    const host = container.querySelector('#variant-card');
+    if (!host) return;
+    try {
+      const resp = await ctx.sendMessage({ type: 'GET_VARIANTS' });
+      variants = Array.isArray(resp && resp.variants) ? resp.variants : [];
+      if (resp && resp.activeVariantId) activeVariantId = resp.activeVariantId;
+    } catch (_) {
+      variants = null; // older SW without variants: hide the manager entirely
+    }
+    renderVariantCard();
+  }
+
+  function renderVariantCard() {
+    const host = container.querySelector('#variant-card');
+    if (!host) return;
+
+    /* SW without variant support (or call failed) — keep the tab fully usable. */
+    if (!variants) {
+      host.innerHTML = '';
+      return;
+    }
+
+    const isMaster = activeVariantId === 'master';
+    const current = variants.find((v) => v.id === activeVariantId);
+
+    host.innerHTML =
+      '<div class="card mt-8">' +
+      '  <div class="card-head"><h2 class="card-title">Resume variants</h2>' +
+      (!isMaster ? '<span class="badge badge-amber">Editing: ' + e(current ? current.name : activeVariantId) + ' variant</span>' : '') +
+      '  </div>' +
+      '  <div class="chip-input">' +
+      '    <select id="variant-select" title="Active variant">' +
+      variants
+        .map(
+          (v) =>
+            '<option value="' + e(v.id) + '"' + (v.id === activeVariantId ? ' selected' : '') + '>' +
+            e(v.name) + (v.hasProfile ? '' : ' (empty)') + '</option>'
+        )
+        .join('') +
+      '      <option value="__new__">+ New variant\u2026</option>' +
+      '    </select>' +
+      '    <button class="btn btn-outline btn-sm" id="variant-duplicate" title="Copy the current variant under a new name">Duplicate</button>' +
+      (isMaster ? '' : '<button class="btn btn-danger btn-sm" id="variant-delete" title="Delete this variant">Delete</button>') +
+      '  </div>' +
+      '  <div class="hint">The active variant is what Tailor, ATS and Auto-fill use \u2014 and what the editor below edits. Master mirrors your main profile.</div>' +
+      '</div>';
+
+    host.querySelector('#variant-select').addEventListener('change', async (ev) => {
+      const value = ev.target.value;
+      if (value === '__new__') {
+        const name = await promptVariantName('New variant', 'e.g. Backend');
+        if (!name) {
+          renderVariantCard();
+          return;
+        }
+        await createVariant(name, clone(draft));
+        return;
+      }
+      if (value === activeVariantId) return;
+      await switchVariant(value);
+    });
+
+    /* The editor renders before variants arrive (async GET_VARIANTS) — sync
+       its save button label now that the name is known. */
+    const saveBtn = container.querySelector('#save-profile');
+    if (saveBtn && !isMaster) {
+      saveBtn.textContent = 'Save ' + (current ? current.name : activeVariantId);
+    }
+
+    host.querySelector('#variant-duplicate').addEventListener('click', async () => {
+      const name = await promptVariantName('Duplicate "' + (current ? current.name : activeVariantId) + '"', 'e.g. Backend');
+      if (!name) return;
+      await createVariant(name, clone(draft));
+    });
+
+    const del = host.querySelector('#variant-delete');
+    if (del) {
+      del.addEventListener('click', async () => {
+        const go = await ctx.confirmDialog({
+          title: 'Delete variant?',
+          messageHTML:
+            '<p>Delete the <b>' + e(current ? current.name : activeVariantId) + '</b> variant?</p>' +
+            '<p>Your master profile is not affected.</p>',
+          confirmLabel: 'Delete',
+          danger: true,
+        });
+        if (!go) return;
+        try {
+          await ctx.sendMessage({ type: 'DELETE_VARIANT', id: activeVariantId });
+          ctx.toast('Variant deleted \u2014 back on Master.', 'success');
+          activeVariantId = 'master';
+          await ctx.sendMessage({ type: 'SET_ACTIVE_VARIANT', id: 'master' });
+          await ctx.refresh();
+          ctx.navigate('resume'); // rebuild editor with the master profile
+        } catch (err) {
+          ctx.toast('Could not delete the variant: ' + err.message, 'error');
+        }
+      });
+    }
+  }
+
+  function promptVariantName(title, placeholder) {
+    return new Promise((resolve) => {
+      ctx.showModal({
+        title,
+        bodyHTML:
+          '<div class="field"><label class="field-label">Variant name</label>' +
+          '<input type="text" id="variant-name-input" placeholder="' + ctx.escapeHtml(placeholder || '') + '" maxlength="40"></div>',
+        actions: [
+          { label: 'Cancel', kind: 'outline', onClick: () => resolve(null) },
+          {
+            label: 'Create',
+            kind: 'primary',
+            onClick: () => {
+              const input = document.querySelector('#variant-name-input');
+              resolve(input ? input.value.trim() : null);
+            },
+          },
+        ],
+      });
+      const input = document.querySelector('#variant-name-input');
+      if (input) {
+        input.focus();
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            const val = input.value.trim();
+            if (ctx.closeModal) ctx.closeModal();
+            resolve(val);
+          }
+        });
+      }
+    });
+  }
+
+  async function createVariant(name, profile) {
+    const id = ctx.uid('variant');
+    try {
+      await ctx.sendMessage({ type: 'SAVE_VARIANT', id, name, profile });
+      variants.push({ id, name, hasProfile: true });
+      ctx.toast('Variant \u201C' + name + '\u201D created from the current resume.', 'success');
+      await switchVariant(id);
+    } catch (err) {
+      ctx.toast('Could not create the variant: ' + err.message, 'error');
+    }
+  }
+
+  async function switchVariant(id) {
+    try {
+      await ctx.sendMessage({ type: 'SET_ACTIVE_VARIANT', id });
+      activeVariantId = id;
+      await ctx.refresh();
+      // The SW serves the active variant's profile via GET_STATE — re-render
+      // the whole tab so the editor edits the switched-to variant.
+      ctx.navigate('resume');
+      const v = variants.find((x) => x.id === id);
+      ctx.toast('Now editing: ' + (v ? v.name : id) + ' variant.', 'success');
+    } catch (err) {
+      ctx.toast('Could not switch variant: ' + err.message, 'error');
+      renderVariantCard();
+    }
+  }
 
   /* ================= profile editor ================= */
 
@@ -417,10 +697,17 @@ export function renderResumeTab(container, ctx) {
       '  <button class="btn btn-outline btn-block" id="add-cert">+ Add certification</button>' +
       '</div>';
 
-    /* --- save --- */
+    /* --- save (v3: saves the ACTIVE variant — master goes through
+       SAVE_PROFILE, which the SW mirrors into variants.master) --- */
+    const isMasterVariant = activeVariantId === 'master';
     html +=
-      '<button class="btn btn-primary btn-block mt-8" id="save-profile">Save profile</button>' +
-      '<div class="hint" style="text-align:center">Saving updates every tab \u2014 tailor, ATS score, jobs fit and builder.</div>';
+      '<button class="btn btn-primary btn-block mt-8" id="save-profile">' +
+      (isMasterVariant ? 'Save profile' : 'Save ' + (activeVariantName() || 'variant')) + '</button>' +
+      '<div class="hint" style="text-align:center">' +
+      (isMasterVariant
+        ? 'Saving updates every tab \u2014 tailor, ATS score, jobs fit and builder.'
+        : 'Saves the <b>' + e(activeVariantName() || activeVariantId) + '</b> variant. Switch to Master in the variants dropdown to edit your main profile.') +
+      '</div>';
 
     editor.innerHTML = html;
     bindInputs(editor);
@@ -516,9 +803,23 @@ export function renderResumeTab(container, ctx) {
       const btn = ev.currentTarget;
       ctx.setBusy(btn, (async () => {
         try {
-          await ctx.sendMessage({ type: 'SAVE_PROFILE', profile: draft });
+          if (activeVariantId && activeVariantId !== 'master' && variants) {
+            await ctx.sendMessage({
+              type: 'SAVE_VARIANT',
+              id: activeVariantId,
+              name: activeVariantName() || activeVariantId,
+              profile: draft,
+            });
+          } else {
+            await ctx.sendMessage({ type: 'SAVE_PROFILE', profile: draft });
+          }
           await ctx.refresh();
-          ctx.toast('Profile saved.', 'success');
+          ctx.toast(
+            activeVariantId && activeVariantId !== 'master' && variants
+              ? 'Variant saved \u2014 tailoring uses it while it is active.'
+              : 'Profile saved.',
+            'success'
+          );
         } catch (err) {
           ctx.toast('Save failed: ' + err.message, 'error');
         }
@@ -563,4 +864,5 @@ export function renderResumeTab(container, ctx) {
 
   renderImportPanel();
   renderEditor();
+  loadVariants(); // v3: GET_VARIANTS (card hides itself if unavailable)
 }

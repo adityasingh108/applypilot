@@ -1,16 +1,30 @@
 // ApplyPilot — background/service-worker.js
 // The message router. ALL chrome.* glue lives here (and in content/):
-// storage, tabs, scripting, downloads, badges, optional AI endpoint calls.
-// Pure logic (parsing, tailoring, scoring, docx) lives in ../core/*.js which
-// are Node-testable ES modules with no chrome/DOM access.
+// storage, tabs, scripting, downloads, badges, alarms, notifications, the
+// optional AI endpoint calls and the companion bridge. Pure logic (parsing,
+// tailoring, scoring, docx, grounding, crypto, QA bank) lives in ../core/*.js
+// which are Node-testable ES modules with no chrome/DOM access. The v3
+// multi-pass LLM pipeline lives in ./llm-pipeline.js.
 
 import { analyzeJD } from '../core/jd-analyzer.js';
-import { tailorResume, applyEdit } from '../core/tailor-engine.js';
+import { applyEdit } from '../core/tailor-engine.js';
 import { scoreATS, projectedScore } from '../core/ats-scorer.js';
 import { buildDocx, buildPrintHtml } from '../core/docx-writer.js';
 import {
-  normalizeProfile, parseResumeText, diffResumes
+  normalizeProfile, parseResumeText, serializeResumeText, diffResumes
 } from '../core/resume-model.js';
+// v3 core modules (pure, Node-testable — see EXTENSION_CONTRACT_V3.md).
+import { scanJD, checkDealbreakers } from '../core/jd-scanner.js';
+import { buildPrepPack } from '../core/interview-prep.js';
+import {
+  normalizeQuestion, matchQABank, generateAlias, generatePassword
+} from '../core/qa-bank.js';
+import { addSources, needsVerification } from '../core/grounding.js';
+import { findDuplicate } from '../core/dedup.js';
+import { encryptJson, decryptJson } from '../core/crypto.js';
+import { sanitizeJDForLLM, buildDraftAnswerPrompt } from '../core/llm-prompts.js';
+// v3 multi-pass LLM pipeline (extractor → rewriter → critic).
+import { chatCompletion, runTailorPipeline } from './llm-pipeline.js';
 
 // ---------------------------------------------------------------------------
 // Storage helpers (chrome.storage.local, key-based)
@@ -23,7 +37,20 @@ const DEFAULT_SETTINGS = {
   aiModel: 'qwen/qwen4-35b-a3b',
   autoFillEnabled: true,
   defaultTemplate: 'clean',
-  quotaLimit: 3
+  quotaLimit: 3,
+  // ---- v3 (EXTENSION_CONTRACT_V3.md) ----
+  activeVariantId: 'master',
+  pausedDomains: [],
+  dealbreakers: {
+    minYoe: null,
+    maxYoe: null,
+    requireRemoteOk: false,
+    targetCities: [],
+    bannedStack: [],
+    maxNoticeDays: null
+  },
+  companionUrl: '',
+  snapshotEvery: 25
 };
 
 /**
@@ -146,6 +173,40 @@ async function updateBadgeForTab(tabId) {
   } catch (_e) { /* cosmetic */ }
 }
 
+// ---------------------------------------------------------------------------
+// Side-panel push channel (v3 resilience): the panel keeps a long-lived port
+// named "ap-port" open. The SW pushes TAB_UPDATED + reminder events through
+// it; on SW sleep/reconnect the panel reconnects (its business). The classic
+// chrome.runtime.sendMessage broadcast stays as a fallback for older panels.
+// ---------------------------------------------------------------------------
+
+const panelPorts = new Set();
+
+try {
+  chrome.runtime.onConnect?.addListener?.((port) => {
+    if (!port || port.name !== 'ap-port') return;
+    panelPorts.add(port);
+    try {
+      port.onDisconnect?.addListener?.(() => panelPorts.delete(port));
+    } catch (_e) { /* port already gone */ }
+  });
+} catch (_e) { /* runtime.onConnect unavailable */ }
+
+/** Push an event to the panel: port first, sendMessage fallback second. */
+function broadcastToPanel(payload) {
+  for (const port of panelPorts) {
+    try {
+      port.postMessage(payload);
+    } catch (_e) {
+      panelPorts.delete(port); // dead port — drop it
+    }
+  }
+  try {
+    const p = chrome.runtime.sendMessage(payload);
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (_e) { /* no receiver — panel closed */ }
+}
+
 /** Broadcast {type:"TAB_UPDATED"} to the panel (may be closed — ignore errors). */
 async function broadcastTabUpdate(tabId, knownTab) {
   try {
@@ -157,21 +218,46 @@ async function broadcastTabUpdate(tabId, knownTab) {
       job: (tabId != null && tabJobs.get(tabId)) || null,
       form: (tabId != null && tabForms.get(tabId)) || null
     };
-    try {
-      chrome.runtime.sendMessage(payload).catch(() => {});
-    } catch (_e) { /* no receiver — panel closed */ }
+    broadcastToPanel(payload);
   } catch (_e) { /* never break the SW for a broadcast */ }
+}
+
+/**
+ * Scan a JD defensively: scanJD must never break detection, so any throw
+ * degrades to null (the history entry simply has no scan data).
+ */
+function scanJdSafe(jdText, jdJsonLd) {
+  try {
+    return scanJD(String(jdText || ''), jdJsonLd || undefined);
+  } catch (_e) {
+    return null;
+  }
 }
 
 /**
  * Store a detected JD as the tab's job context and persist it to history.
  * Called for content-script JD_DETECTED notifications and ANALYZE_PAGE_REQ
- * scan results alike.
+ * scan results alike. v3: the JD scan (must-haves/red flags) and the
+ * JSON-LD X-Ray payload travel with the tab context AND the history entry;
+ * triggered dealbreakers additionally raise a SHOW_BANNER to the page.
  */
 async function handleJdDetected(jd, tabId) {
   try {
     if (!jd) return;
     await storageSet({ lastJD: jd }); // v1 compat
+    const rawScan = scanJdSafe(jd.text, jd.jdJsonLd);
+    const jdJsonLd = jd.jdJsonLd || null;
+    // v3 seam: the scan carried by TAB_UPDATED / GET_TAB_CONTEXT / history is
+    // the SAME shape as the TAILOR response's jdScan — scanJD output spread
+    // with a `dealbreakers` key (the triggered-rule array). The Dashboard
+    // alert chip and the Tailor scan strip both read scan.dealbreakers.
+    let triggered = [];
+    try {
+      const settings = await getSettings();
+      const rules = settings.dealbreakers || DEFAULT_SETTINGS.dealbreakers;
+      triggered = (checkDealbreakers(rawScan, rules) || {}).triggered || [];
+    } catch (_e) { /* scanner is enrichment only */ }
+    const scan = rawScan ? { ...rawScan, dealbreakers: triggered } : null;
     if (tabId != null) {
       tabJobs.set(tabId, {
         jd,
@@ -179,12 +265,21 @@ async function handleJdDetected(jd, tabId) {
         sourceUrl: jd.url || '',
         site: jd.site || 'generic',
         detectedAt: Date.now(),
-        sessionId: null
+        sessionId: null,
+        scan,
+        jdJsonLd
       });
     }
-    await persistJobHistory(jd);
+    await persistJobHistory(jd, { scan, jdJsonLd });
     await updateBadgeForTab(tabId);
     await broadcastTabUpdate(tabId, null);
+
+    // Dealbreaker banner (best-effort — never blocks the flow above).
+    try {
+      if (triggered.length && tabId != null) {
+        chrome.tabs.sendMessage(tabId, { type: 'SHOW_BANNER', triggered }).catch(() => {});
+      }
+    } catch (_e) { /* banner is enrichment only */ }
   } catch (_e) { /* persistence must never break detection */ }
 }
 
@@ -209,8 +304,11 @@ function normalizeHistoryUrl(raw) {
   }
 }
 
-/** Persist every detected job page (dedupe by normalized url, cap 200). */
-async function persistJobHistory(jd) {
+/**
+ * Persist every detected job page (dedupe by normalized url, cap 200).
+ * v3: new entries also store the JD scan result and the JSON-LD X-Ray payload.
+ */
+async function persistJobHistory(jd, extras) {
   if (!jd || !jd.url) return;
   const norm = normalizeHistoryUrl(jd.url);
   if (!norm) return;
@@ -226,6 +324,9 @@ async function persistJobHistory(jd) {
     existing.lastSeen = now;
     existing.visits = (existing.visits || 1) + 1;
     if (jd.applyUrl) existing.applyUrl = jd.applyUrl;
+    if (extras && extras.scan) existing.scan = extras.scan;
+    if (extras && extras.jdJsonLd) existing.jdJsonLd = extras.jdJsonLd;
+    if (jd.jdJsonLd) existing.jdJsonLd = jd.jdJsonLd;
   } else {
     const jdText = String(jd.text || '').slice(0, HISTORY_JD_CHARS);
     list.unshift({
@@ -239,7 +340,9 @@ async function persistJobHistory(jd) {
       jdAnalysis: analyzeJD(jdText),
       firstSeen: now,
       lastSeen: now,
-      visits: 1
+      visits: 1,
+      scan: (extras && extras.scan) || null,
+      jdJsonLd: (extras && extras.jdJsonLd) || jd.jdJsonLd || null
     });
   }
 
@@ -250,103 +353,397 @@ async function persistJobHistory(jd) {
 }
 
 // ---------------------------------------------------------------------------
-// Optional AI tailoring (OpenAI-compatible chat/completions)
+// PII redaction (v3) — used for ANY console output from this worker, so a
+// log line never leaks a full email/phone. Passwords are never logged at all.
 // ---------------------------------------------------------------------------
 
-/**
- * POST to the configured OpenAI-compatible chat/completions endpoint.
- * Returns {ok:true, content, latencyMs} or {ok:false, error, latencyMs}.
- * 30s AbortController timeout; any failure is non-fatal (callers fall back
- * to the local heuristic engine).
- */
-async function chatCompletion(settings, messages, { maxTokens = 3000 } = {}) {
-  const endpoint = /\/chat\/completions\/?$/.test(settings.aiEndpoint)
-    ? settings.aiEndpoint
-    : settings.aiEndpoint.replace(/\/$/, '') + '/chat/completions';
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 30000);
-  const startedAt = Date.now();
-  try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${settings.aiKey}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      },
-      body: JSON.stringify({
-        model: settings.aiModel,
-        messages,
-        stream: false,
-        temperature: 0.5,
-        max_tokens: maxTokens,
-        // qwen4: disable thinking mode so replies are clean JSON.
-        chat_template_kwargs: { enable_thinking: false }
-      }),
-      signal: controller.signal
-    });
-    if (!resp.ok) {
-      return { ok: false, error: `HTTP ${resp.status}`, latencyMs: Date.now() - startedAt };
-    }
-    const data = await resp.json();
-    const content = data?.choices?.[0]?.message?.content; // standard OpenAI shape
-    if (typeof content !== 'string') {
-      return { ok: false, error: 'No message content in response', latencyMs: Date.now() - startedAt };
-    }
-    return { ok: true, content, latencyMs: Date.now() - startedAt };
-  } catch (e) {
-    return { ok: false, error: String(e && e.message ? e.message : e), latencyMs: Date.now() - startedAt };
-  } finally {
-    clearTimeout(timeout);
-  }
+/** "aisha@gmail.com" → "a***@***.com" */
+function redactEmail(s) {
+  return String(s || '').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, (m) => {
+    const at = m.indexOf('@');
+    if (at <= 0) return m;
+    const tld = m.slice(m.lastIndexOf('.') + 1);
+    return `${m[0]}***@***.${tld}`;
+  });
 }
 
-/** Strip ```json fences and parse the first JSON object out of a reply. */
-function parseEditsJson(content) {
-  let text = String(content || '').trim();
-  const fence = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/);
-  if (fence) text = fence[1].trim();
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start === -1 || end === -1 || end <= start) return null;
+/** "+91 98765 43210" → "+91 *******210" (keeps country code + last 3 digits) */
+function redactPhone(s) {
+  return String(s || '').replace(/\+?\d[\d\s().-]{6,}\d/g, (m) => {
+    const digits = m.replace(/\D/g, '');
+    if (digits.length < 5) return m;
+    const cc = m.trim().startsWith('+') ? '+' + digits.slice(0, 2) : '';
+    const tail = digits.slice(-3);
+    const stars = '*'.repeat(Math.max(1, digits.length - (cc ? 5 : 3)));
+    return `${cc} ${stars}${tail}`.trim();
+  });
+}
+
+/** Redact every known PII pattern from a string before logging it. */
+function redactPII(s) {
+  return redactPhone(redactEmail(s));
+}
+
+// ---------------------------------------------------------------------------
+// Domain pause (v3): user-paused hosts are skipped by page analysis, auto-
+// fill, resume injection, harvest AND content-script injection (defense in
+// depth — the content scripts exit on their own too).
+// ---------------------------------------------------------------------------
+
+/** host === d or host ends with "."+d (subdomains included). */
+function isHostPaused(url, pausedDomains) {
+  if (!Array.isArray(pausedDomains) || !pausedDomains.length) return false;
+  let host = '';
   try {
-    const parsed = JSON.parse(text.slice(start, end + 1));
-    return parsed && Array.isArray(parsed.edits) ? parsed.edits : null;
+    host = new URL(String(url || '')).hostname.toLowerCase();
   } catch (_e) {
-    return null;
+    return false;
+  }
+  if (!host) return false;
+  return pausedDomains.some((d) => {
+    const dom = String(d || '').toLowerCase().trim();
+    if (!dom) return false;
+    return host === dom || host.endsWith('.' + dom);
+  });
+}
+
+/** Lowercase hostname of a tab/page URL, '' when unparseable. */
+function hostOf(url) {
+  try {
+    return new URL(String(url || '')).hostname.toLowerCase();
+  } catch (_e) {
+    return '';
   }
 }
 
-/**
- * Ask the configured OpenAI-compatible endpoint to tailor the resume.
- * Returns an array of raw edits [{bulletId, expId, type, oldText, newText}]
- * or null on ANY failure (the caller falls back to the local engine).
- * The prompt forbids inventing employers/roles/dates/credentials/metrics.
- */
-async function aiTailorEdits(settings, profile, jdText) {
-  if (!settings.aiEndpoint || !settings.aiKey) return null;
+// ---------------------------------------------------------------------------
+// Resume variants (v3): variants[id] = {id, name, profile}. The `master`
+// variant mirrors the classic `profile` storage key (kept in sync by
+// writeProfile below); the active variant is what TAILOR/auto-fill use.
+// ---------------------------------------------------------------------------
 
-  const system = [
-    'You are a resume-tailoring assistant. You rewrite an existing resume to match a job description.',
-    'STRICT SAFETY RULES:',
-    '1. NEVER invent employers, job titles, dates, credentials, metrics, numbers, tools or achievements that are not already present in the resume.',
-    '2. Rewrite existing bullets to LEAD with job-description keywords that the bullet already demonstrates, using strong action verbs.',
-    '3. You may add a per-role summary line and add missing job-description keywords ONLY if they already appear in the candidate\'s skills list.',
-    '4. Every rewritten bullet must preserve all the original facts.',
-    'Return STRICT JSON only, no markdown fences, with this exact shape:',
-    '{"edits":[{"bulletId":"<existing bullet id or null>","expId":"<existing experience id>","type":"rewrite|add-keyword|summary|new-bullet","oldText":"<original bullet text or empty>","newText":"<new text>"}]}'
-  ].join('\n');
+const SEED_VARIANTS = [
+  ['master', 'Master'],
+  ['backend', 'Backend'],
+  ['appsec', 'AppSec'],
+  ['fullstack', 'Full-Stack']
+];
 
-  const user = `RESUME JSON:\n${JSON.stringify(profile, null, 2)}\n\nJOB DESCRIPTION:\n${jdText}`;
-
-  const result = await chatCompletion(settings, [
-    { role: 'system', content: system },
-    { role: 'user', content: user }
-  ]);
-  if (!result.ok) return null;
-  return parseEditsJson(result.content);
+/** First-run seed: copy the master profile into the 3 preset variants. */
+async function ensureVariantsSeeded() {
+  const { variants, profile } = await storageGet(['variants', 'profile']);
+  if (variants && Object.keys(variants).length) return;
+  const master = profile ? normalizeProfile(profile) : normalizeProfile({});
+  const all = { master: { id: 'master', name: 'Master', profile: master } };
+  for (const [id, name] of SEED_VARIANTS.slice(1)) {
+    all[id] = { id, name, profile: normalizeProfile(JSON.parse(JSON.stringify(master))) };
+  }
+  await storageSet({ variants: all });
 }
+
+/** Write the master resume: `profile` and variants.master stay mirrored. */
+async function writeProfile(profile) {
+  const { variants } = await storageGet('variants');
+  const all = variants || {};
+  all.master = { id: 'master', name: (all.master && all.master.name) || 'Master', profile };
+  await storageSet({ profile, variants: all });
+}
+
+/** The resume the user is currently editing: active variant, else master. */
+async function getActiveProfile() {
+  const [{ variants, profile }, settings] = await Promise.all([
+    storageGet(['variants', 'profile']),
+    getSettings()
+  ]);
+  const all = variants || {};
+  const activeId = settings.activeVariantId || 'master';
+  if (all[activeId] && all[activeId].profile) return normalizeProfile(all[activeId].profile);
+  if (profile) return normalizeProfile(profile);
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Q&A bank (v3): known + custom answers shared between auto-fill and the
+// panel. Entries are normalized through core/qa-bank.js and capped at 200.
+// ---------------------------------------------------------------------------
+
+const QA_BANK_CAP = 200;
+
+/** Upsert one entry (by id or normalized key). Returns {id} or {error}. */
+async function upsertQaEntry(raw) {
+  const label = String((raw && raw.label) || '').trim();
+  const answer = String((raw && raw.answer) || '').trim();
+  if (!label || !answer) return { error: 'Question and answer are both required.' };
+
+  let norm = null;
+  try {
+    norm = normalizeQuestion(label);
+  } catch (_e) {
+    norm = null;
+  }
+  const key = (norm && norm.key) ||
+    'custom_' + label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40);
+  const finalLabel = (norm && norm.label) || label;
+
+  const { qaBank } = await storageGet('qaBank');
+  let list = Array.isArray(qaBank) ? qaBank.slice() : [];
+  const now = new Date().toISOString();
+  let existing = raw.id ? list.find((e) => e && e.id === raw.id) : null;
+  if (!existing) existing = list.find((e) => e && e.key === key);
+
+  if (existing) {
+    existing.label = finalLabel;
+    existing.answer = answer;
+    existing.updatedAt = now;
+    existing.usageCount = existing.usageCount || 0;
+    await storageSet({ qaBank: list });
+    return { id: existing.id };
+  }
+
+  const entry = {
+    id: 'q' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    key,
+    label: finalLabel,
+    answer,
+    updatedAt: now,
+    usageCount: 0
+  };
+  list.push(entry);
+  if (list.length > QA_BANK_CAP) list = list.slice(list.length - QA_BANK_CAP); // drop oldest
+  await storageSet({ qaBank: list });
+  return { id: entry.id };
+}
+
+// ---------------------------------------------------------------------------
+// Vault (v3): AES-GCM(PBKDF2) encrypted credentials. The passphrase lives
+// ONLY in this module-level variable — SW sleep = locked; the panel unlocks
+// again on demand. The stored shape is {salt, iv, ct} (see core/crypto.js).
+// ---------------------------------------------------------------------------
+
+let vaultPassphrase = null; // module-level: lost on SW sleep → locked
+let vaultData = null;        // decrypted {credentials:[...]} while unlocked
+
+/** Re-encrypt the in-memory vault data with the held passphrase. */
+async function persistVault() {
+  const payload = await encryptJson(vaultData, vaultPassphrase);
+  await storageSet({ vault: payload });
+}
+
+// ---------------------------------------------------------------------------
+// Backup / restore / CSV / auto-snapshots (v3)
+// ---------------------------------------------------------------------------
+
+/** Full dump for GET_BACKUP + snapshots. NEVER includes settings.aiKey. */
+async function buildBackupDump() {
+  const { profile, variants, applications, tailorSessions, jobHistory, qaBank, recipes } =
+    await storageGet(['profile', 'variants', 'applications', 'tailorSessions', 'jobHistory', 'qaBank', 'recipes']);
+  const settings = await getSettings();
+  const { aiKey: _neverExported, ...safeSettings } = settings; // the key never leaves the profile
+  return {
+    profile: profile || null,
+    variants: variants || {},
+    applications: applications || [],
+    tailorSessions: tailorSessions || {},
+    jobHistory: jobHistory || [],
+    qaBank: qaBank || [],
+    recipes: recipes || {},
+    settings: safeSettings,
+    exportedAt: new Date().toISOString(),
+    version: 3
+  };
+}
+
+/** RFC4180: quote a field when it contains a comma, quote, CR or LF. */
+function csvEscape(v) {
+  const s = String(v == null ? '' : v);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+/**
+ * Auto-snapshot: called after every SAVE_APPLICATION. When the counter
+ * reaches settings.snapshotEvery, the full backup is downloaded — encrypted
+ * with the vault key when the vault is unlocked, else as a "_plain" JSON
+ * with a warning notification. The counter then resets.
+ */
+async function maybeSnapshot() {
+  try {
+    const settings = await getSettings();
+    const every = Number(settings.snapshotEvery) > 0 ? Number(settings.snapshotEvery) : 25;
+    const { snapshotCount } = await storageGet('snapshotCount');
+    const count = (snapshotCount || 0) + 1;
+    if (count < every) {
+      await storageSet({ snapshotCount: count });
+      return;
+    }
+    await storageSet({ snapshotCount: 0 });
+
+    const dump = await buildBackupDump();
+    const stamp = new Date().toISOString().slice(0, 10);
+    let json;
+    let filename;
+    if (vaultPassphrase && vaultData) {
+      const encrypted = await encryptJson(dump, vaultPassphrase);
+      json = JSON.stringify(encrypted);
+      filename = `applypilot-snapshot-${stamp}.json`;
+    } else {
+      json = JSON.stringify(dump);
+      filename = `applypilot-snapshot-${stamp}_plain.json`;
+      showBasicNotification(
+        'ap-snapshot-warning',
+        'ApplyPilot snapshot',
+        'Snapshot saved WITHOUT vault encryption (the vault is locked). Store it carefully.'
+      );
+    }
+    const url = bytesToUrl(new TextEncoder().encode(json), 'application/json');
+    await chrome.downloads.download({ url, filename, saveAs: false });
+  } catch (_e) {
+    /* a failed snapshot must never break SAVE_APPLICATION */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reminders (v3): a 30-minute alarm scans applications for due follow-ups,
+// deadlines and interview-prep check-ins (createdAt + 3 days with no logged
+// interview rounds). Each kind fires at most once per application
+// (tracked in app.remindersSent).
+// ---------------------------------------------------------------------------
+
+const REMINDER_ALARM = 'ap-reminder-tick';
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** Feature-detected basic notification (icon48). */
+function showBasicNotification(notifId, title, message) {
+  try {
+    if (!chrome.notifications || typeof chrome.notifications.create !== 'function') return;
+    const iconUrl = typeof chrome.runtime.getURL === 'function'
+      ? chrome.runtime.getURL('assets/icon48.png')
+      : 'assets/icon48.png';
+    const p = chrome.notifications.create(notifId, { type: 'basic', iconUrl, title, message });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (_e) { /* notifications optional */ }
+}
+
+function reminderCopy(kind, app) {
+  const what = app.title || 'your application';
+  const where = app.company ? ` at ${app.company}` : '';
+  if (kind === 'follow-up') return `Time to follow up on ${what}${where}.`;
+  if (kind === 'deadline') return `Deadline is due: ${what}${where}.`;
+  return `Check in and prep for ${what}${where} — no interview rounds logged yet.`;
+}
+
+/** One reminder: notification (app id in the notification id) + panel push. */
+function fireReminder(app, kind, at) {
+  showBasicNotification(
+    `ap-reminder-${app.id}-${kind}`,
+    'ApplyPilot reminder',
+    reminderCopy(kind, app)
+  );
+  broadcastToPanel({
+    type: 'REMINDER',
+    kind,
+    appId: app.id,
+    company: app.company || '',
+    title: app.title || '',
+    at
+  });
+  try {
+    console.log('[ApplyPilot] reminder:', redactPII(`${kind} — ${app.title || ''} at ${app.company || ''}`));
+  } catch (_e) { /* logging must never throw */ }
+}
+
+/** Alarm body: find due-but-unsent reminders across all applications. */
+async function processReminders() {
+  const { applications } = await storageGet('applications');
+  const list = applications || [];
+  const now = Date.now();
+  let changed = false;
+  for (const app of list) {
+    if (!app || !app.id) continue;
+    const sent = Array.isArray(app.remindersSent) ? app.remindersSent.slice() : [];
+    const sentKinds = new Set(sent.map((r) => r && r.kind));
+
+    const due = [];
+    if (app.followUpAt && Date.parse(app.followUpAt) <= now) due.push('follow-up');
+    if (app.deadlineAt && Date.parse(app.deadlineAt) <= now) due.push('deadline');
+    const rounds = Array.isArray(app.interviewRounds) ? app.interviewRounds : [];
+    const created = Date.parse(app.createdAt || app.date || '');
+    if (!rounds.length && created && (now - created) >= THREE_DAYS_MS) due.push('interview-prep');
+
+    for (const kind of due) {
+      if (sentKinds.has(kind)) continue;
+      const at = new Date().toISOString();
+      sent.push({ at, kind });
+      sentKinds.add(kind);
+      changed = true;
+      fireReminder(app, kind, at);
+    }
+    if (due.length) app.remindersSent = sent;
+  }
+  if (changed) await storageSet({ applications: list });
+}
+
+// ---------------------------------------------------------------------------
+// Companion bridge (v3): an optional local helper app. Fire-and-forget JSON
+// POSTs — NEVER any aiKey or vault contents — that fail silently.
+// ---------------------------------------------------------------------------
+
+async function postCompanion(settings, payload) {
+  const url = settings && settings.companionUrl;
+  if (!url) return;
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  } catch (_e) { /* companion optional — silent fail */ }
+}
+
+// ---------------------------------------------------------------------------
+// Recipes (v3 teach mode): recorded macros merged per domain, deduped by
+// selector, capped at 50 entries per domain.
+// ---------------------------------------------------------------------------
+
+async function mergeRecipe(recipe) {
+  if (!recipe || !Array.isArray(recipe.entries) || !recipe.entries.length) return null;
+  const domain = String(recipe.domain || '').toLowerCase();
+  if (!domain) return null;
+
+  const { recipes } = await storageGet('recipes');
+  const all = recipes || {};
+  const cur = all[domain] || { entries: [], updatedAt: new Date().toISOString() };
+  const seen = new Set(cur.entries.map((e) => e && e.selector).filter(Boolean));
+  let added = 0;
+  for (const e of recipe.entries) {
+    if (!e || !e.selector || seen.has(e.selector)) continue;
+    cur.entries.push(e); // append; dedupe by selector
+    seen.add(e.selector);
+    added += 1;
+  }
+  if (!added && cur.updatedAt) {
+    return domain; // nothing new — still confirm the domain to the caller
+  }
+  cur.entries = cur.entries.slice(-50); // cap 50/domain (keep newest)
+  cur.updatedAt = new Date().toISOString();
+  all[domain] = cur;
+  await storageSet({ recipes: all });
+  return domain;
+}
+
+/** Recipes recorded for a host ("" → empty recipe book). */
+async function recipesForHost(host) {
+  if (!host) return {};
+  const { recipes } = await storageGet('recipes');
+  return (recipes && recipes[host]) || {};
+}
+
+// ---------------------------------------------------------------------------
+// Optional AI tailoring (OpenAI-compatible chat/completions)
+// ---------------------------------------------------------------------------
+// v3: the multi-pass pipeline (sanitizer → extractor → rewriter → critic,
+// each with a 30s timeout and a per-pass local fallback) lives in
+// ./llm-pipeline.js; chatCompletion is imported from there. Only the
+// 1-line connectivity probe for the Settings tab stays here.
 
 /** 1-line connectivity probe for the Settings tab. Reports model + latency. */
 async function aiTestConnection(settings) {
@@ -361,46 +758,6 @@ async function aiTestConnection(settings) {
   };
 }
 
-/**
- * Validate raw (possibly AI) edits against the real profile so nothing that
- * does not correspond to an existing bullet can slip through. Valid edits
- * become the contract Edit shape; invalid ones are dropped.
- */
-function normalizeEdits(rawEdits, profile) {
-  const edits = [];
-  let n = 0;
-  for (const raw of rawEdits) {
-    if (!raw || typeof raw !== 'object') continue;
-    const type = ['rewrite', 'add-keyword', 'summary', 'new-bullet'].includes(raw.type)
-      ? raw.type : null;
-    if (!type || typeof raw.newText !== 'string' || !raw.newText.trim()) continue;
-    if (typeof raw.oldText !== 'string') continue;
-
-    const exp = profile.experience.find((e) => e.id === raw.expId) || null;
-    const bullet = exp && raw.bulletId
-      ? exp.bullets.find((b) => b.id === raw.bulletId) || null
-      : null;
-
-    // For bullet-targeted edits, the oldText must match the real bullet.
-    if ((type === 'rewrite' || (type === 'add-keyword' && raw.bulletId)) && !bullet) continue;
-    if (bullet && raw.oldText.trim().toLowerCase() !== bullet.text.trim().toLowerCase()) continue;
-    if (type === 'summary' && !exp) continue;
-    if (type === 'new-bullet' && !exp) continue;
-
-    n += 1;
-    edits.push({
-      id: 'e' + n,
-      bulletId: bullet ? bullet.id : null,
-      expId: exp ? exp.id : null,
-      type,
-      oldText: bullet ? bullet.text : raw.oldText,
-      newText: raw.newText.trim(),
-      status: 'pending'
-    });
-  }
-  return edits;
-}
-
 /** Re-apply non-dismissed edits of a session onto the original resume. */
 function reapplyEdits(originalProfile, edits) {
   const tailored = normalizeProfile(JSON.parse(JSON.stringify(originalProfile)));
@@ -409,6 +766,23 @@ function reapplyEdits(originalProfile, edits) {
     applyEdit(tailored, edit);
   }
   return tailored;
+}
+
+/**
+ * Every text the candidate has actually written (bullets, skills, summary,
+ * projects, certifications) — the corpus grounding checks metrics against.
+ */
+function profileTexts(profile) {
+  const texts = [];
+  if (!profile) return texts;
+  if (profile.summary) texts.push(profile.summary);
+  for (const s of profile.skills || []) texts.push(String(s));
+  for (const e of profile.experience || []) {
+    for (const b of e.bullets || []) texts.push(b.text);
+  }
+  for (const p of profile.projects || []) texts.push(p.description || p.name || '');
+  for (const c of profile.certifications || []) texts.push(c.name || '');
+  return texts;
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +806,43 @@ function sanitizeFileToken(s) {
   return String(s || '').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'resume';
 }
 
+/** Chunked base64 (0x8000 per String.fromCharCode batch — avoids stack overflow). */
+function bytesToBase64(bytes) {
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+/**
+ * First_Last_Company_Role.docx — name words are title-cased from the
+ * profile, company+role come from the tab's job context / session / history,
+ * every token is sanitized to [A-Za-z0-9_-] with runs collapsed. Falls back
+ * to Tailored_Resume when nothing usable is known.
+ */
+function buildResumeFilename(profile, job) {
+  const clean = (s) => String(s || '')
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/_{2,}/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const nameWords = String((profile && profile.basics && profile.basics.name) || '')
+    .trim().split(/\s+/)
+    .filter(Boolean)
+    .map((w) => clean(w))
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+
+  const parts = [...nameWords];
+  const company = clean(job && job.company);
+  const role = clean((job && (job.title || job.role)) || '');
+  if (company) parts.push(company);
+  if (role) parts.push(role);
+  if (!parts.length) return 'Tailored_Resume.docx';
+  return parts.join('_') + '.docx';
+}
+
 // ---------------------------------------------------------------------------
 // Page analysis (with lazy content-script injection)
 // ---------------------------------------------------------------------------
@@ -449,6 +860,11 @@ async function analyzeActiveTab() {
   if (!tab || !tab.id) return { error: 'No active tab.' };
   if (!/^https?:/i.test(tab.url || '')) {
     return { error: 'ApplyPilot can only analyze http(s) pages, not browser-internal pages.' };
+  }
+  // v3: paused domains are never analyzed (and never injected into, below).
+  const settings = await getSettings();
+  if (isHostPaused(tab.url, settings.pausedDomains)) {
+    return { error: 'This domain is paused in ApplyPilot settings.' };
   }
 
   const ask = () => chrome.tabs.sendMessage(tab.id, { type: 'JD_SCAN_REQ' });
@@ -529,6 +945,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         chrome.runtime.sendMessage(msg).catch(() => {});
       } catch (_e) { /* popup closed — ignore */ }
       return false;
+    case 'TEACH_RECORDED': {
+      // v3 teach mode: merge the recorded recipe per domain, then tell the
+      // panel (RECIPE_SAVED) so it can refresh its recipe list.
+      const recipe = msg.recipe || null;
+      mergeRecipe(recipe)
+        .then((domain) => {
+          if (domain) {
+            try {
+              broadcastToPanel({ type: 'RECIPE_SAVED', domain });
+            } catch (_e) { /* panel closed */ }
+          }
+        })
+        .catch(() => {});
+      return false; // handled asynchronously, no response
+    }
+    case 'FORM_FIELD_CORRECTED': {
+      // v3 form memory: the user corrected a field — surface it to the panel
+      // (the in-page Save button sends SAVE_QA_ENTRY_FROM_FIELD separately).
+      try {
+        broadcastToPanel(msg);
+      } catch (_e) { /* panel closed */ }
+      return false;
+    }
     default:
       break;
   }
@@ -558,7 +997,8 @@ async function handleMessage(msg, sender) {
     }
 
     case 'SAVE_PROFILE': {
-      await storageSet({ profile: normalizeProfile(msg.profile) });
+      // v3: the `profile` key and the master variant stay mirrored.
+      await writeProfile(normalizeProfile(msg.profile));
       return { ok: true };
     }
 
@@ -580,22 +1020,54 @@ async function handleMessage(msg, sender) {
         return { error: 'Weekly free tailoring quota used up (free plan resets every Monday).' };
       }
 
-      const { profile: storedProfile } = await storageGet('profile');
-      if (!storedProfile) return { error: 'No resume saved yet. Import your resume first.' };
-      const profile = normalizeProfile(storedProfile);
+      // v3 source resume: explicit variantId > active variant > master.
+      const { variants, profile: storedProfile } = await storageGet(['variants', 'profile']);
+      const allVariants = variants || {};
+      const variantId =
+        (msg.variantId && allVariants[msg.variantId] && msg.variantId) ||
+        (allVariants[settings.activeVariantId] && settings.activeVariantId) ||
+        null;
+      let profile = null;
+      if (variantId) profile = normalizeProfile(allVariants[variantId].profile);
+      else if (storedProfile) profile = normalizeProfile(storedProfile);
+      if (!profile) return { error: 'No resume saved yet. Import your resume first.' };
+
       const jdText = String(msg.jdText || '');
       const analysis = analyzeJD(jdText);
 
-      // 1. Try the optional AI endpoint, 2. fall back to the local engine.
-      let edits = null;
-      if (settings.aiEndpoint && settings.aiKey) {
-        const raw = await aiTailorEdits(settings, profile, jdText);
-        if (raw) edits = normalizeEdits(raw, profile);
+      // v3: multi-pass LLM pipeline (extractor → rewriter → critic), each
+      // pass falling back locally on failure — sanitizeJDForLLM protects
+      // every JD that goes to the wire (see ./llm-pipeline.js).
+      const { edits, passes, engine } = await runTailorPipeline({ settings, profile, jdText });
+
+      // Grounding on BOTH engines: source chips + needs-verification flags.
+      let grounded = edits;
+      try {
+        grounded = addSources(edits, profile) || edits;
+      } catch (_e) { /* grounding is enrichment, never fatal */ }
+      const originals = profileTexts(profile);
+      for (const e of grounded) {
+        try {
+          e.needsVerification = needsVerification(e.newText, [e.oldText, ...originals]);
+        } catch (_e2) {
+          e.needsVerification = false;
+        }
       }
-      if (!edits || !edits.length) {
-        edits = tailorResume(profile, jdText).edits;
+
+      const tailoredResume = reapplyEdits(profile, grounded);
+
+      // v3 JD scan + dealbreaker alerts (scanner failures degrade gracefully).
+      let scan;
+      try {
+        scan = scanJD(jdText);
+      } catch (_e) {
+        scan = { mustHaves: [], niceToHaves: [], redFlags: [] };
       }
-      const tailoredResume = reapplyEdits(profile, edits);
+      let dealbreakerAlerts = [];
+      try {
+        dealbreakerAlerts = (checkDealbreakers(scan, settings.dealbreakers || DEFAULT_SETTINGS.dealbreakers) || {}).triggered || [];
+      } catch (_e) { /* rules are optional enrichment */ }
+      const jdScan = { ...scan, dealbreakers: dealbreakerAlerts };
 
       const sessionId = 's' + Date.now();
       const { tailorSessions } = await storageGet('tailorSessions');
@@ -608,15 +1080,16 @@ async function handleMessage(msg, sender) {
         jdText,
         jdAnalysis: analysis,
         originalResume: profile,
-        edits,
+        edits: grounded,
         tailoredResume,
         createdAt: new Date().toISOString(),
-        quotaWeek: quotaState.week
+        quotaWeek: quotaState.week,
+        variantId: variantId || 'master'
       };
       await storageSet({ tailorSessions: sessions });
       await incrementQuota();
 
-      return { sessionId, edits, tailoredResume };
+      return { sessionId, edits: grounded, tailoredResume, passes, engine, jdScan };
     }
 
     case 'SET_EDIT_STATUS': {
@@ -644,25 +1117,51 @@ async function handleMessage(msg, sender) {
       const issue = issues.find((i) => i.id === msg.fixId);
       if (!issue || !issue.fix) return { error: 'Unknown fix.' };
       const fixed = normalizeProfile(issue.fix.apply(profile));
-      await storageSet({ profile: fixed });
+      await writeProfile(fixed); // v3: keep variants.master mirrored
       return { score: scoreATS(fixed).score };
     }
 
     case 'SAVE_APPLICATION': {
-      const { applications } = await storageGet('applications');
+      const { applications, jobHistory } = await storageGet(['applications', 'jobHistory']);
       const list = applications || [];
+      const raw = msg.app || {};
       const app = {
-        id: msg.app?.id || 'a' + Date.now(),
-        sessionId: msg.app?.sessionId || '',
-        company: msg.app?.company || '',
-        title: msg.app?.title || '',
-        url: msg.app?.url || '',
-        date: msg.app?.date || new Date().toISOString().slice(0, 10),
-        status: msg.app?.status || 'saved'
+        id: raw.id || 'a' + Date.now(),
+        sessionId: raw.sessionId || '',
+        company: raw.company || '',
+        title: raw.title || '',
+        url: raw.url || '',
+        date: raw.date || new Date().toISOString().slice(0, 10),
+        status: raw.status || 'saved',
+        // v3 tracker fields (defaults keep old entries shape-compatible).
+        createdAt: raw.createdAt || new Date().toISOString(),
+        contacts: Array.isArray(raw.contacts) ? raw.contacts : [],
+        interviewRounds: Array.isArray(raw.interviewRounds) ? raw.interviewRounds : [],
+        remindersSent: Array.isArray(raw.remindersSent) ? raw.remindersSent : [],
+        notes: raw.notes || ''
       };
+      if (raw.followUpAt) app.followUpAt = raw.followUpAt;
+      if (raw.deadlineAt) app.deadlineAt = raw.deadlineAt;
+
+      // v3 dedup warning: the panel asks "Already applied via X on DATE —
+      // save anyway?" using this response; saving is never blocked.
+      let duplicate = null;
+      try {
+        const dup = findDuplicate(app, list, jobHistory || []);
+        if (dup && dup.matchType) duplicate = { matchType: dup.matchType, match: dup.match };
+      } catch (_e) { /* dedup is advisory only */ }
+
       list.push(app);
       await storageSet({ applications: list });
-      return { ok: true };
+
+      // v3: auto-snapshot counter + companion bridge (both best-effort).
+      await maybeSnapshot();
+      postCompanion(await getSettings(), {
+        type: 'application_saved',
+        app: { company: app.company, title: app.title, status: app.status, date: app.date, url: app.url }
+      });
+
+      return { ok: true, duplicate };
     }
 
     case 'UPDATE_APPLICATION': {
@@ -684,25 +1183,34 @@ async function handleMessage(msg, sender) {
       if (settings.autoFillEnabled === false) {
         return { error: 'Auto-fill is disabled in settings.' };
       }
-      const { profile, tailorSessions } = await storageGet(['profile', 'tailorSessions']);
-      if (!profile) return { error: 'No resume saved yet. Import your resume first.' };
+      const { tailorSessions, qaBank } = await storageGet(['tailorSessions', 'qaBank']);
       const session = msg.sessionId ? (tailorSessions || {})[msg.sessionId] : null;
-      const resume = session ? session.tailoredResume : profile;
+      // v3: without a session the ACTIVE VARIANT resume is used.
+      const resume = session ? session.tailoredResume : await getActiveProfile();
+      if (!resume) return { error: 'No resume saved yet. Import your resume first.' };
 
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab || !tab.id) return { error: 'No active tab.' };
       if (!/^https?:/i.test(tab.url || '')) {
         return { error: 'Auto-fill only works on http(s) pages.' };
       }
+      // v3: paused domains are never auto-filled.
+      if (isHostPaused(tab.url, settings.pausedDomains)) {
+        return { error: 'This domain is paused in ApplyPilot settings.' };
+      }
 
       // Attach the tab's job context (may be null — auto-fill never guesses).
       const jobContext = tabJobs.get(tab.id) || null;
       if (jobContext) jobContext.sessionId = msg.sessionId || null;
+      // v3: teach-mode recipes for this host + the Q&A bank snapshot ride along.
+      const recipes = await recipesForHost(hostOf(tab.url));
       const payload = {
         type: 'AUTOFILL_RUN',
         profile: resume,
         sessionId: msg.sessionId || '',
-        jobContext
+        jobContext,
+        recipes,
+        qaBank: Array.isArray(qaBank) ? qaBank : []
       };
 
       try {
@@ -750,7 +1258,7 @@ async function handleMessage(msg, sender) {
       } else {
         merged = parsed;
       }
-      await storageSet({ profile: merged });
+      await writeProfile(merged); // v3: keep variants.master mirrored
       return { ok: true, profile: merged };
     }
 
@@ -815,16 +1323,746 @@ async function handleMessage(msg, sender) {
       return { score: projectedScore(profile, msg.issueIds || []) };
     }
 
+    // ---------------- v3: harvest all open tabs (§Service worker 2) ----------
+    case 'HARVEST_TABS': {
+      const settings = await getSettings();
+      const profile = await getActiveProfile();
+      if (!profile) return { error: 'No resume saved yet. Import your resume first.' };
+
+      const { applications, jobHistory } = await storageGet(['applications', 'jobHistory']);
+      let tabs = [];
+      try {
+        tabs = await chrome.tabs.query({});
+      } catch (_e) {
+        return { error: 'Could not enumerate tabs.' };
+      }
+
+      // http(s) only, skip paused hosts, skip the panel's own extension page.
+      // Capped at 30; scanned sequentially with a small delay and WITHOUT
+      // ever focusing a tab (no chrome.tabs.update/activate anywhere here).
+      const candidates = tabs
+        .filter((t) => t && t.id != null && /^https?:/i.test(t.url || ''))
+        .filter((t) => !isHostPaused(t.url, settings.pausedDomains))
+        .slice(0, 30);
+
+      const results = [];
+      const failed = [];
+      for (const tab of candidates) {
+        const url = tab.url || '';
+        let result = null;
+        try {
+          result = await chrome.tabs.sendMessage(tab.id, { type: 'JD_SCAN_REQ' });
+        } catch (_e) {
+          // Content script not injected yet — lazy-inject then retry once.
+          try {
+            await injectContentScripts(tab.id);
+            result = await chrome.tabs.sendMessage(tab.id, { type: 'JD_SCAN_REQ' });
+          } catch (_e2) {
+            failed.push({ tabId: tab.id, reason: 'unreachable (reload the tab?)' });
+            continue;
+          }
+        }
+        result = result || { type: 'JD_NONE' };
+        if (result.type !== 'JD_DETECTED' || !result.jd || !result.jd.text) {
+          failed.push({ tabId: tab.id, reason: 'no job description found' });
+          continue;
+        }
+
+        const jd = result.jd;
+        const analysis = analyzeJD(jd.text || '');
+        const { fit, gaps } = fitScore(profile, jd.text || '');
+        let duplicateOf = null;
+        try {
+          const dup = findDuplicate(
+            { url: jd.url || url, company: jd.company, title: jd.title },
+            applications || [],
+            jobHistory || []
+          );
+          if (dup && dup.matchType) duplicateOf = { matchType: dup.matchType, match: dup.match };
+        } catch (_e) { /* advisory only */ }
+        const scan = scanJdSafe(jd.text, jd.jdJsonLd);
+
+        // Merge into the visited-jobs history (existing persistence path).
+        await persistJobHistory(jd, { scan, jdJsonLd: jd.jdJsonLd || null });
+
+        results.push({
+          tabId: tab.id,
+          url: jd.url || url,
+          title: jd.title || analysis.title || '',
+          company: jd.company || analysis.company || '',
+          jd,
+          analysis,
+          fit,
+          gaps,
+          duplicateOf,
+          scan
+        });
+        await new Promise((r) => setTimeout(r, 120)); // sequential, gentle
+      }
+      results.sort((a, b) => (b.fit || 0) - (a.fit || 0)); // ranked by fit desc
+
+      // Companion bridge: minimal summary, no aiKey, no vault — fire-and-forget.
+      postCompanion(settings, {
+        type: 'harvest_done',
+        results: results.map((r) => ({ title: r.title, company: r.company, url: r.url, fit: r.fit }))
+      });
+
+      return { results, failed };
+    }
+
+    // ---------------- v3: variants (§6) ---------------------------------------
+    case 'GET_VARIANTS': {
+      const settings = await getSettings();
+      const { variants } = await storageGet('variants');
+      const list = Object.values(variants || {})
+        .filter(Boolean)
+        .map((v) => ({
+          id: v.id,
+          name: v.name || v.id,
+          hasProfile: Boolean(
+            v.profile &&
+            (((v.profile.skills || []).length) ||
+             ((v.profile.experience || []).length) ||
+             (v.profile.basics && v.profile.basics.name))
+          )
+        }))
+        .sort((a, b) => (a.id === 'master' ? -1 : b.id === 'master' ? 1 : 0));
+      return { variants: list, activeVariantId: settings.activeVariantId || 'master' };
+    }
+
+    case 'SAVE_VARIANT': {
+      if (!msg.id || typeof msg.id !== 'string') return { error: 'Variant id required.' };
+      const { variants } = await storageGet('variants');
+      const all = variants || {};
+      const existing = all[msg.id];
+      const name = String(msg.name || (existing && existing.name) || msg.id);
+      const profile = msg.profile ? normalizeProfile(msg.profile) : (existing && existing.profile) || null;
+      if (!profile) return { error: 'Variant profile required.' };
+      all[msg.id] = { id: msg.id, name, profile };
+      if (msg.id === 'master') {
+        // master mirrors the classic `profile` key.
+        await storageSet({ variants: all, profile });
+      } else {
+        await storageSet({ variants: all });
+      }
+      return { ok: true };
+    }
+
+    case 'DELETE_VARIANT': {
+      if (msg.id === 'master') return { error: 'The master variant cannot be deleted.' };
+      const { variants } = await storageGet('variants');
+      const all = variants || {};
+      if (!all[msg.id]) return { error: 'Unknown variant.' };
+      delete all[msg.id];
+      const patch = { variants: all };
+      const settings = await getSettings();
+      if ((settings.activeVariantId || 'master') === msg.id) {
+        patch.settings = { ...settings, activeVariantId: 'master' };
+      }
+      await storageSet(patch);
+      return { ok: true };
+    }
+
+    case 'SET_ACTIVE_VARIANT': {
+      const { variants } = await storageGet('variants');
+      const all = variants || {};
+      if (!all[msg.id]) return { error: 'Unknown variant.' };
+      const settings = await getSettings();
+      const patch = { settings: { ...settings, activeVariantId: msg.id } };
+      if (msg.id === 'master' && all.master && all.master.profile) {
+        // Master ↔ `profile` mirror stays exact when switching back to it.
+        patch.profile = all.master.profile;
+      }
+      await storageSet(patch);
+      return { ok: true };
+    }
+
+    // ---------------- v3: Q&A bank (§7) --------------------------------------
+    case 'GET_QA_BANK': {
+      const { qaBank } = await storageGet('qaBank');
+      return { entries: Array.isArray(qaBank) ? qaBank : [] };
+    }
+
+    case 'SAVE_QA_ENTRY':
+    case 'SAVE_QA_ENTRY_FROM_FIELD': {
+      // From the field: {label, value}; from the panel: {entry:{label,answer}}.
+      const raw = msg.type === 'SAVE_QA_ENTRY_FROM_FIELD'
+        ? { label: msg.label, answer: msg.value }
+        : (msg.entry || {});
+      const saved = await upsertQaEntry(raw);
+      return saved.error ? saved : { ok: true, id: saved.id };
+    }
+
+    case 'DELETE_QA_ENTRY': {
+      const { qaBank } = await storageGet('qaBank');
+      const list = (Array.isArray(qaBank) ? qaBank : []).filter((e) => e && e.id !== msg.id);
+      await storageSet({ qaBank: list });
+      return { ok: true };
+    }
+
+    // ---------------- v3: vault (§4) ------------------------------------------
+    case 'VAULT_STATUS': {
+      const { vault } = await storageGet('vault');
+      return {
+        initialized: Boolean(vault),
+        unlocked: Boolean(vaultPassphrase && vaultData),
+        credentials: (vaultPassphrase && vaultData && Array.isArray(vaultData.credentials))
+          ? vaultData.credentials
+          : []
+      };
+    }
+
+    case 'VAULT_INIT': {
+      const { vault } = await storageGet('vault');
+      if (vault) return { ok: false, error: 'Vault already initialized.' };
+      const passphrase = String(msg.passphrase || '');
+      if (!passphrase) return { ok: false, error: 'Passphrase required.' };
+      try {
+        vaultData = { credentials: [] };
+        vaultPassphrase = passphrase;
+        await persistVault();
+        return { ok: true };
+      } catch (_e) {
+        vaultPassphrase = null;
+        vaultData = null;
+        return { ok: false, error: 'Vault initialization failed.' };
+      }
+    }
+
+    case 'VAULT_UNLOCK': {
+      const { vault } = await storageGet('vault');
+      if (!vault) return { ok: false, error: 'Vault is not initialized.' };
+      try {
+        vaultData = await decryptJson(vault, String(msg.passphrase || ''));
+        vaultPassphrase = String(msg.passphrase || '');
+        return { ok: true, credentials: (vaultData && vaultData.credentials) || [] };
+      } catch (_e) {
+        vaultPassphrase = null; // wrong passphrase → stays locked
+        vaultData = null;
+        return { ok: false, error: 'Wrong passphrase.' };
+      }
+    }
+
+    case 'VAULT_LOCK': {
+      // SW sleep also locks; the panel re-unlocks with the passphrase.
+      vaultPassphrase = null;
+      vaultData = null;
+      return { ok: true };
+    }
+
+    case 'VAULT_ADD_CRED': {
+      if (!vaultPassphrase || !vaultData) return { ok: false, error: 'Vault is locked.' };
+      const cred = msg.cred || {};
+      const entry = {
+        id: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        site: String(cred.site || ''),
+        url: String(cred.url || ''),
+        emailAlias: String(cred.emailAlias || ''),
+        password: String(cred.password || ''),
+        securityAnswers: Array.isArray(cred.securityAnswers) ? cred.securityAnswers : [],
+        createdAt: new Date().toISOString()
+      };
+      vaultData.credentials = [...(vaultData.credentials || []), entry];
+      try {
+        await persistVault();
+      } catch (_e) {
+        return { ok: false, error: 'Vault write failed.' };
+      }
+      return { ok: true, id: entry.id };
+    }
+
+    case 'VAULT_DELETE_CRED': {
+      if (!vaultPassphrase || !vaultData) return { ok: false, error: 'Vault is locked.' };
+      vaultData.credentials = (vaultData.credentials || []).filter((c) => c && c.id !== msg.id);
+      try {
+        await persistVault();
+      } catch (_e) {
+        return { ok: false, error: 'Vault write failed.' };
+      }
+      return { ok: true };
+    }
+
+    // ---------------- v3: credential generation (signup helper) ----------------
+    case 'GEN_CREDENTIALS': {
+      const company = String(msg.company || '');
+      // Alias from the active variant's email; fall back to the master email.
+      const activeP = await getActiveProfile();
+      let email = (activeP && activeP.basics && activeP.basics.email) || '';
+      if (!email) {
+        const { profile: master } = await storageGet('profile');
+        email = (master && master.basics && master.basics.email) || '';
+      }
+      if (!email) return { ok: false, error: 'No email in your resume — add one before generating aliases.' };
+
+      let emailAlias;
+      let password;
+      try {
+        emailAlias = generateAlias(email, company);
+        password = generatePassword();
+      } catch (_e) {
+        return { ok: false, error: 'Credential generation failed.' };
+      }
+
+      // Auto-store when the vault happens to be unlocked (never blocks).
+      let stored = false;
+      let id = null;
+      if (vaultPassphrase && vaultData) {
+        try {
+          const res = await handleMessage({ type: 'VAULT_ADD_CRED', cred: { site: company, emailAlias, password } }, sender);
+          if (res && res.ok) {
+            stored = true;
+            id = res.id;
+          }
+        } catch (_e) { /* auto-store is best-effort */ }
+      }
+      return { ok: true, emailAlias, password, stored, id };
+    }
+
+    // ---------------- v3: backup / restore / CSV (§5) -------------------------
+    case 'GET_BACKUP': {
+      return buildBackupDump();
+    }
+
+    case 'RESTORE_BACKUP': {
+      let dump = msg.json;
+      if (typeof dump === 'string') {
+        try {
+          dump = JSON.parse(dump);
+        } catch (_e) {
+          return { ok: false, errors: ['Invalid JSON.'] };
+        }
+      }
+      if (!dump || typeof dump !== 'object' || Array.isArray(dump)) {
+        return { ok: false, errors: ['Backup must be a JSON object.'] };
+      }
+
+      const counts = {};
+      const errors = [];
+      const skip = (key, why) => errors.push(`${key} skipped: ${why}`);
+
+      // profile (singleton — restored when plausible)
+      try {
+        if (dump.profile && typeof dump.profile === 'object' && dump.profile.basics) {
+          await writeProfile(normalizeProfile(dump.profile));
+          counts.profile = 1;
+        } else if ('profile' in dump && dump.profile != null) {
+          skip('profile', 'not a resume object');
+        }
+      } catch (_e) {
+        skip('profile', 'invalid shape');
+      }
+
+      // variants — merge by id, existing local entries win
+      try {
+        if (dump.variants && typeof dump.variants === 'object' && !Array.isArray(dump.variants)) {
+          const { variants } = await storageGet('variants');
+          const all = variants || {};
+          let added = 0;
+          for (const [id, v] of Object.entries(dump.variants)) {
+            if (!id || !v || typeof v !== 'object' || !v.profile) continue;
+            if (all[id]) continue;
+            all[id] = { id, name: v.name || id, profile: normalizeProfile(v.profile) };
+            added += 1;
+          }
+          await storageSet({ variants: all });
+          counts.variants = added;
+        } else if (dump.variants != null) {
+          skip('variants', 'expected an object map');
+        }
+      } catch (_e) {
+        skip('variants', 'invalid shape');
+      }
+
+      // applications — merge by id, add only missing
+      try {
+        if (Array.isArray(dump.applications)) {
+          const { applications } = await storageGet('applications');
+          const list = applications || [];
+          const have = new Set(list.map((a) => a && a.id));
+          let added = 0;
+          for (const a of dump.applications) {
+            if (!a || typeof a !== 'object' || !a.id || have.has(a.id)) continue;
+            list.push(a);
+            have.add(a.id);
+            added += 1;
+          }
+          await storageSet({ applications: list });
+          counts.applications = added;
+        } else if (dump.applications != null) {
+          skip('applications', 'expected an array');
+        }
+      } catch (_e) {
+        skip('applications', 'invalid shape');
+      }
+
+      // tailorSessions — merge by sessionId, add only missing
+      try {
+        if (dump.tailorSessions && typeof dump.tailorSessions === 'object' && !Array.isArray(dump.tailorSessions)) {
+          const { tailorSessions } = await storageGet('tailorSessions');
+          const sessions = tailorSessions || {};
+          let added = 0;
+          for (const [sid, s] of Object.entries(dump.tailorSessions)) {
+            if (!sid || !s || typeof s !== 'object' || sessions[sid]) continue;
+            sessions[sid] = s;
+            added += 1;
+          }
+          await storageSet({ tailorSessions: sessions });
+          counts.tailorSessions = added;
+        } else if (dump.tailorSessions != null) {
+          skip('tailorSessions', 'expected an object map');
+        }
+      } catch (_e) {
+        skip('tailorSessions', 'invalid shape');
+      }
+
+      // jobHistory — merge by normalized url, add only missing, cap 200
+      try {
+        if (Array.isArray(dump.jobHistory)) {
+          const { jobHistory } = await storageGet('jobHistory');
+          const list = jobHistory || [];
+          const have = new Set(list.map((j) => j && j.url).filter(Boolean));
+          let added = 0;
+          for (const j of dump.jobHistory) {
+            if (!j || typeof j !== 'object' || !j.url) continue;
+            const norm = normalizeHistoryUrl(j.url);
+            if (!norm || have.has(norm)) continue;
+            list.push({ ...j, url: norm });
+            have.add(norm);
+            added += 1;
+          }
+          list.sort((a, b) => new Date(b.lastSeen || 0) - new Date(a.lastSeen || 0));
+          if (list.length > HISTORY_CAP) list.length = HISTORY_CAP;
+          await storageSet({ jobHistory: list });
+          counts.jobHistory = added;
+        } else if (dump.jobHistory != null) {
+          skip('jobHistory', 'expected an array');
+        }
+      } catch (_e) {
+        skip('jobHistory', 'invalid shape');
+      }
+
+      // qaBank — merge by key, add only missing, cap 200
+      try {
+        if (Array.isArray(dump.qaBank)) {
+          const { qaBank } = await storageGet('qaBank');
+          const list = Array.isArray(qaBank) ? qaBank : [];
+          const have = new Set(list.map((e) => e && e.key).filter(Boolean));
+          let added = 0;
+          for (const e of dump.qaBank) {
+            if (!e || typeof e !== 'object' || !e.key || !e.answer || have.has(e.key)) continue;
+            list.push(e);
+            have.add(e.key);
+            added += 1;
+          }
+          const capped = list.slice(Math.max(0, list.length - QA_BANK_CAP));
+          await storageSet({ qaBank: capped });
+          counts.qaBank = added;
+        } else if (dump.qaBank != null) {
+          skip('qaBank', 'expected an array');
+        }
+      } catch (_e) {
+        skip('qaBank', 'invalid shape');
+      }
+
+      // recipes — union entries per domain, dedupe by selector, cap 50/domain
+      try {
+        if (dump.recipes && typeof dump.recipes === 'object' && !Array.isArray(dump.recipes)) {
+          const { recipes } = await storageGet('recipes');
+          const all = recipes || {};
+          let added = 0;
+          for (const [domain, r] of Object.entries(dump.recipes)) {
+            if (!domain || !r || !Array.isArray(r.entries)) continue;
+            const cur = all[domain] || { entries: [], updatedAt: new Date().toISOString() };
+            const seen = new Set(cur.entries.map((e) => e && e.selector).filter(Boolean));
+            for (const e of r.entries) {
+              if (!e || !e.selector || seen.has(e.selector)) continue;
+              cur.entries.push(e);
+              seen.add(e.selector);
+              added += 1;
+            }
+            cur.entries = cur.entries.slice(-50);
+            cur.updatedAt = new Date().toISOString();
+            all[domain] = cur;
+          }
+          await storageSet({ recipes: all });
+          counts.recipes = added;
+        } else if (dump.recipes != null) {
+          skip('recipes', 'expected an object map');
+        }
+      } catch (_e) {
+        skip('recipes', 'invalid shape');
+      }
+
+      // settings — safe keys only; a backup NEVER overwrites the aiKey.
+      try {
+        if (dump.settings && typeof dump.settings === 'object' && !Array.isArray(dump.settings)) {
+          const { aiKey: _fromBackup, ...safe } = dump.settings;
+          const current = await getSettings();
+          await storageSet({ settings: { ...current, ...safe } });
+          counts.settings = Object.keys(safe).length;
+        } else if (dump.settings != null) {
+          skip('settings', 'expected an object');
+        }
+      } catch (_e) {
+        skip('settings', 'invalid shape');
+      }
+
+      return { ok: true, counts, errors };
+    }
+
+    case 'EXPORT_CSV': {
+      const { applications } = await storageGet('applications');
+      const header = ['company', 'title', 'status', 'date', 'url', 'followUpAt', 'deadlineAt'];
+      const rows = [header];
+      for (const a of applications || []) {
+        if (!a) continue;
+        rows.push([
+          a.company || '', a.title || '', a.status || '', a.date || '',
+          a.url || '', a.followUpAt || '', a.deadlineAt || ''
+        ]);
+      }
+      // RFC4180: CRLF line endings, fields quoted when needed.
+      const csv = rows.map((r) => r.map(csvEscape).join(',')).join('\r\n') + '\r\n';
+      return { csv };
+    }
+
+    // ---------------- v3: prep pack / highlight / inject (§ new messages) ----
+    case 'GET_PREP_PACK': {
+      const { profile: master, tailorSessions, jobHistory } =
+        await storageGet(['profile', 'tailorSessions', 'jobHistory']);
+      const active = await getActiveProfile();
+      let jd = null;
+      let analysis = null;
+      let base = active || master;
+      if (msg.sessionId) {
+        const session = (tailorSessions || {})[msg.sessionId];
+        if (!session) return { error: 'Unknown session.' };
+        jd = { title: session.jobTitle, company: session.company, text: session.jdText };
+        analysis = session.jdAnalysis;
+        base = session.tailoredResume || session.originalResume || base;
+      } else if (msg.historyId) {
+        const entry = (jobHistory || []).find((j) => j && j.id === msg.historyId);
+        if (!entry) return { error: 'Unknown history entry.' };
+        jd = { title: entry.title, company: entry.company, text: entry.jdText };
+        analysis = entry.jdAnalysis || analyzeJD(entry.jdText || '');
+      } else {
+        return { error: 'sessionId or historyId required.' };
+      }
+      if (!base) return { error: 'No resume saved yet.' };
+      try {
+        return buildPrepPack(normalizeProfile(base), jd, analysis);
+      } catch (_e) {
+        return { error: 'Prep pack build failed.' };
+      }
+    }
+
+    case 'HIGHLIGHT': {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || !tab.id) return { ok: false, error: 'No active tab.' };
+      let matched = [];
+      let missing = [];
+      if (msg.sessionId) {
+        const { tailorSessions } = await storageGet('tailorSessions');
+        const session = (tailorSessions || {})[msg.sessionId];
+        if (!session) return { error: 'Unknown session.' };
+        // matched/missing JD phrases vs the kept+pending tailored resume.
+        const resumeText = serializeResumeText(session.tailoredResume || session.originalResume || {}).toLowerCase();
+        for (const kw of ((session.jdAnalysis && session.jdAnalysis.keywords) || [])) {
+          const term = String(kw.term || '').toLowerCase();
+          if (!term) continue;
+          (resumeText.includes(term) ? matched : missing).push(kw.term);
+        }
+      }
+      const payload = {
+        type: 'HIGHLIGHT_JD',
+        matched,
+        missing,
+        clear: !msg.sessionId // null/empty session = clear the highlights
+      };
+      try {
+        await chrome.tabs.sendMessage(tab.id, payload);
+      } catch (_e) {
+        try {
+          await injectContentScripts(tab.id);
+          await chrome.tabs.sendMessage(tab.id, payload);
+        } catch (_e2) { /* page unreachable — highlights are best-effort */ }
+      }
+      return { ok: true, matched, missing };
+    }
+
+    case 'GENERATE_AND_INJECT': {
+      if (msg.format && msg.format !== 'docx') {
+        return { ok: false, error: 'Only docx generation is supported.' };
+      }
+      const settings = await getSettings();
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || !tab.id) return { ok: false, error: 'No active tab.' };
+      const tabUrl = tab.url || '';
+      if (!/^https?:/i.test(tabUrl)) {
+        return { ok: false, error: 'Resume injection only works on http(s) pages.' };
+      }
+      // v3: paused domains never receive injected files.
+      if (isHostPaused(tabUrl, settings.pausedDomains)) {
+        return { ok: false, error: 'This domain is paused in ApplyPilot settings.' };
+      }
+
+      const { tailorSessions, jobHistory } = await storageGet(['tailorSessions', 'jobHistory']);
+      const session = msg.sessionId ? (tailorSessions || {})[msg.sessionId] : null;
+      const resume = session ? session.tailoredResume : await getActiveProfile();
+      if (!resume) return { ok: false, error: 'No resume to attach.' };
+      const normalized = normalizeProfile(resume);
+      const bytes = buildDocx(normalized);
+
+      // Filename: job context (active tab) → session → matching history entry.
+      const ctx = tabJobs.get(tab.id) || null;
+      let job = (ctx && ctx.jd) || null;
+      if (!job && session) job = { company: session.company, title: session.jobTitle };
+      if (!job) {
+        const norm = normalizeHistoryUrl(tabUrl);
+        const entry = (jobHistory || []).find(
+          (j) => j && (j.url === norm || (j.applyUrl && normalizeHistoryUrl(j.applyUrl) === norm))
+        );
+        if (entry) job = { company: entry.company, title: entry.title };
+      }
+      const filename = buildResumeFilename(normalized, job);
+
+      const base64 = bytesToBase64(bytes);
+      const payload = {
+        base64,
+        filename,
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      };
+      // No frameId → ALL frames receive it; the first frame to answer ok wins
+      // (chrome collects responses for us), the others are ignored.
+      let resp = null;
+      try {
+        resp = await chrome.tabs.sendMessage(tab.id, { type: 'INJECT_RESUME_FILE', payload });
+      } catch (_e) {
+        try {
+          await injectContentScripts(tab.id);
+          resp = await chrome.tabs.sendMessage(tab.id, { type: 'INJECT_RESUME_FILE', payload });
+        } catch (_e2) {
+          return { ok: false, filename, error: 'Could not reach this page — check cross-origin iframes.' };
+        }
+      }
+      resp = resp || {};
+      if (resp.ok) {
+        return { ok: true, filename, injectedInto: resp.injectedInto || '', totalInputs: resp.totalInputs || 0 };
+      }
+      return { ok: false, filename, error: resp.error || 'File injection failed — check cross-origin iframes.' };
+    }
+
+    // ---------------- v3: teach mode relay (§8 recipes) -----------------------
+    case 'RECORD_TOGGLE': {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || !tab.id) return { ok: false, error: 'No active tab.' };
+      if (!/^https?:/i.test(tab.url || '')) {
+        return { ok: false, error: 'Recording only works on http(s) pages.' };
+      }
+      const settings = await getSettings();
+      if (isHostPaused(tab.url, settings.pausedDomains)) {
+        return { ok: false, error: 'This domain is paused in ApplyPilot settings.' };
+      }
+      const payload = { type: msg.on ? 'RECORD_START' : 'RECORD_STOP' };
+      try {
+        return await chrome.tabs.sendMessage(tab.id, payload);
+      } catch (_e) {
+        try {
+          await injectContentScripts(tab.id);
+          return await chrome.tabs.sendMessage(tab.id, payload);
+        } catch (_e2) {
+          return { ok: false, error: 'Could not reach this page. Reload it and try again.' };
+        }
+      }
+    }
+
+    // ---------------- v3: companion bridge (§8) --------------------------------
+    case 'COMPANION_TEST': {
+      const settings = await getSettings();
+      const url = msg.url || settings.companionUrl;
+      if (!url) return { ok: false, message: 'No companion URL configured.' };
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ping: true }),
+          signal: controller.signal
+        });
+        return { ok: resp.ok, message: resp.ok ? 'Companion responded.' : `HTTP ${resp.status}` };
+      } catch (e) {
+        return { ok: false, message: `No response from companion (${String(e && e.message ? e.message : e)}).` };
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    // ---------------- v3: AI draft for open-ended form questions ---------------
+    case 'AI_DRAFT': {
+      const settings = await getSettings();
+      const { qaBank } = await storageGet('qaBank');
+      const bank = Array.isArray(qaBank) ? qaBank : [];
+      const profile = await getActiveProfile();
+      const tabId = sender && sender.tab ? sender.tab.id : null;
+      const tabJob = (tabId != null && tabJobs.get(tabId)) || null;
+      const jdText = (tabJob && tabJob.jd && tabJob.jd.text) || '';
+      const question = String(msg.question || msg.fieldLabel || '');
+
+      // LLM path — JD sanitized first (prompt-injection defense), header set.
+      if (settings.aiEndpoint && settings.aiKey) {
+        let sanitized = '';
+        try {
+          sanitized = sanitizeJDForLLM(jdText);
+        } catch (_e) {
+          sanitized = '';
+        }
+        const qaSnippet = bank.slice(0, 10).map((e) => `${e.label}: ${e.answer}`).join('\n');
+        try {
+          // buildDraftAnswerPrompt embeds INJECTION_HEADER + the <jd> block.
+          const prompt = buildDraftAnswerPrompt(
+            question, JSON.stringify(profile || {}), sanitized, qaSnippet
+          );
+          const result = await chatCompletion(settings, [
+            { role: 'user', content: prompt }
+          ], { maxTokens: 800 });
+          if (result.ok && result.content && result.content.trim()) {
+            return { text: result.content.trim(), source: 'llm' };
+          }
+        } catch (_e) { /* fall through to the template */ }
+      }
+
+      // Template fallback: a saved Q&A answer when we have one, else a short
+      // grounded line from the profile (the content script styles it as
+      // NEEDS REVIEW either way).
+      let known = null;
+      try {
+        known = matchQABank(question, bank);
+      } catch (_e) {
+        known = null;
+      }
+      const text = (known && known.answer) ||
+        (profile && profile.summary
+          ? profile.summary
+          : 'Draft answer — edit before submitting.');
+      return { text, source: 'template' };
+    }
+
     // ---------------- UI addition (settings: "clear all data") ----------------
     case 'CLEAR_DATA': {
       await chrome.storage.local.clear();
       await storageSet({
         settings: DEFAULT_SETTINGS,
         applications: [],
-        quota: { week: isoWeekKey(), used: 0 }
+        quota: { week: isoWeekKey(), used: 0 },
+        snapshotCount: 0,
+        variants: {}
       });
       tabJobs.clear();
       tabForms.clear();
+      panelPorts.clear();
+      vaultPassphrase = null; // wipe the in-memory vault key too
+      vaultData = null;
       setBadge('');
       return { ok: true };
     }
@@ -897,12 +2135,20 @@ async function handleMessage(msg, sender) {
 // ---------------------------------------------------------------------------
 
 chrome.commands?.onCommand?.addListener?.(async (command) => {
-  if (command !== 'analyze-page') return;
-  const result = await analyzeActiveTab(); // stores tab context + history
-  // Tell the panel if it happens to be open.
-  try {
-    chrome.runtime.sendMessage({ type: 'PAGE_ANALYZED', result }).catch(() => {});
-  } catch (_e) { /* panel closed — ignore */ }
+  if (command === 'analyze-page') {
+    const result = await analyzeActiveTab(); // stores tab context + history
+    // Tell the panel if it happens to be open.
+    try {
+      chrome.runtime.sendMessage({ type: 'PAGE_ANALYZED', result }).catch(() => {});
+    } catch (_e) { /* panel closed — ignore */ }
+    return;
+  }
+  if (command === 'command-palette') {
+    // v3: open the side panel (the command IS the user gesture sidePanel.open
+    // needs) and tell the panel to show its palette overlay.
+    openSidePanelForActiveTab();
+    broadcastToPanel({ type: 'OPEN_PALETTE' });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -923,7 +2169,9 @@ try {
           sourceUrl: parent.sourceUrl || '',
           site: parent.site || 'generic',
           detectedAt: parent.detectedAt || Date.now(),
-          sessionId: null
+          sessionId: null,
+          scan: parent.scan || null,           // v3: JD scan rides along
+          jdJsonLd: parent.jdJsonLd || null    // v3: JSON-LD X-Ray payload
         });
       }
     } catch (_e) { /* never break on tab events */ }
@@ -970,11 +2218,55 @@ function enableSidePanelOnActionClick() {
   } catch (_e) { /* sidePanel unavailable on older Chrome */ }
 }
 
+/** Open the side panel for the active tab (needs a user gesture context). */
+function openSidePanelForActiveTab() {
+  getActiveTab().then((tab) => {
+    try {
+      if (tab && tab.id != null && chrome.sidePanel && typeof chrome.sidePanel.open === 'function') {
+        const p = chrome.sidePanel.open({ tabId: tab.id });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch (_e) { /* sidePanel unavailable */ }
+  }).catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Reminders alarm (v3): re-created on every SW startup — alarms do survive
+// service-worker restarts, but re-creating is cheap and defensive.
+// ---------------------------------------------------------------------------
+
+function ensureReminderAlarm() {
+  try {
+    const p = chrome.alarms?.create?.(REMINDER_ALARM, { delayInMinutes: 30, periodInMinutes: 30 });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (_e) { /* alarms unavailable */ }
+}
+
+try {
+  chrome.alarms?.onAlarm?.addListener?.((alarm) => {
+    if (alarm && alarm.name === REMINDER_ALARM) {
+      processReminders().catch(() => {});
+    }
+  });
+} catch (_e) { /* alarms unavailable */ }
+
+// Reminder notification click IS a user gesture → the panel may be opened.
+try {
+  chrome.notifications?.onClicked?.addListener?.((notifId) => {
+    if (!String(notifId || '').startsWith('ap-reminder')) return;
+    openSidePanelForActiveTab();
+  });
+} catch (_e) { /* notifications unavailable */ }
+
 // Runs on every service-worker start (browser launch, update, event wake)…
 enableSidePanelOnActionClick();
 // …and the startup migration backfills LLM defaults for existing installs
 // (v1 shipped an empty endpoint/key) without overwriting user values.
 migrateSettings().catch(() => {});
+// v3 startup: seed the variant presets (idempotent) + re-create the reminder
+// alarm. SW sleep locks the vault again by design (module-level key resets).
+ensureVariantsSeeded().catch(() => {});
+ensureReminderAlarm();
 
 // ---------------------------------------------------------------------------
 // Install: seed defaults
@@ -982,11 +2274,15 @@ migrateSettings().catch(() => {});
 
 chrome.runtime.onInstalled.addListener(async () => {
   enableSidePanelOnActionClick();
-  const { settings, applications, quota } = await storageGet(['settings', 'applications', 'quota']);
+  const { settings, applications, quota, snapshotCount } =
+    await storageGet(['settings', 'applications', 'quota', 'snapshotCount']);
   const patch = {};
   if (!settings) patch.settings = DEFAULT_SETTINGS;
   if (!applications) patch.applications = [];
   if (!quota) patch.quota = { week: isoWeekKey(), used: 0 };
+  if (snapshotCount == null) patch.snapshotCount = 0;
   if (Object.keys(patch).length) await storageSet(patch);
+  await ensureVariantsSeeded().catch(() => {});
+  ensureReminderAlarm();
   setBadge('');
 });

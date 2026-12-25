@@ -102,3 +102,204 @@
 .ap-log::-webkit-scrollbar { width: 8px; }
 .ap-log::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
 .ap-log::-webkit-scrollbar-track { background: transparent; }
+
+/*
+ * v3 additions below.
+ * These classes style the widgets ApplyPilot renders INSIDE the overlay's
+ * shadow root (chips legend) and act as the canonical styles for the
+ * page-level widgets (banner, mini prompt, AI Draft button, recording
+ * indicator). Page-level copies are built with the same ap- class names and
+ * inline styles, because content.css is only loaded inside shadow roots —
+ * so inline styles guarantee appearance in the page DOM.
+ */
+
+/* Amber log line for cross-origin / shadow-DOM notes */
+.ap-line.frame { color: #b45309; }
+
+/* Dealbreaker banner (page-top, fixed, dismissible) */
+.ap-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2147483647;
+  margin: 0;
+  background: #dc2626;
+  color: #ffffff;
+  padding: 10px 14px;
+  font: 13px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.35);
+  pointer-events: auto;
+  border-bottom: 2px solid #991b1b;
+}
+
+.ap-banner-title {
+  font-weight: 700;
+  font-size: 13.5px;
+  margin-bottom: 4px;
+}
+
+.ap-banner-item {
+  padding: 1px 0 1px 12px;
+  text-indent: -12px;
+}
+
+.ap-banner-close {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  border: 0;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 12px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.ap-banner-close:hover { background: rgba(255, 255, 255, 0.32); }
+
+/* Keyword heatmap chips legend (overlay fallback when CSS.highlights is
+ * unavailable) */
+.ap-chips {
+  padding: 8px 12px;
+  border-top: 1px solid #e2e8f0;
+}
+.ap-chips-title {
+  font-weight: 700;
+  font-size: 12px;
+  color: #0f172a;
+  margin: 2px 0 6px;
+}
+.ap-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.ap-chip {
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-chip.match { background: #dcfce7; color: #15803d; }
+.ap-chip.miss  { background: #fee2e2; color: #b91c1c; }
+
+/* Floating chips legend box (page-level fallback when no overlay exists) */
+.ap-chips-legend {
+  position: fixed;
+  top: 64px;
+  right: 16px;
+  z-index: 2147483645;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(15, 23, 42, 0.25);
+  padding: 10px 12px;
+  max-width: 260px;
+  font: 12px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #0f172a;
+  pointer-events: auto;
+}
+
+/* Mini prompt (form memory: "Save answer … to Q&A Brain?") */
+.ap-mini-prompt {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  z-index: 2147483645;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-left: 4px solid #2563eb;
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(15, 23, 42, 0.25);
+  padding: 10px 12px;
+  max-width: 300px;
+  font: 12.5px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #0f172a;
+  pointer-events: auto;
+}
+.ap-mini-prompt b { font-weight: 600; }
+.ap-mini-actions { display: flex; gap: 6px; margin-top: 8px; }
+.ap-mini-btn {
+  flex: 1;
+  border: 0;
+  border-radius: 8px;
+  padding: 5px 0;
+  font-weight: 600;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ap-mini-btn.primary { background: #2563eb; color: #ffffff; }
+.ap-mini-btn.ghost   { background: #e2e8f0; color: #0f172a; }
+
+/* AI Draft button (floating near open-ended textareas) */
+.ap-ai-draft {
+  position: absolute;
+  z-index: 2147483644;
+  border: 0;
+  border-radius: 8px;
+  background: #2563eb;
+  color: #ffffff;
+  font: 600 11.5px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  padding: 5px 9px;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.4);
+}
+.ap-ai-draft:hover { filter: brightness(0.93); }
+
+/* Teach-mode recording indicator */
+.ap-recording {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 2147483646;
+  background: #dc2626;
+  color: #ffffff;
+  border-radius: 999px;
+  padding: 7px 14px;
+  font: 600 12.5px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  box-shadow: 0 6px 20px rgba(220, 38, 38, 0.4);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  pointer-events: auto;
+  animation: ap-rec-pulse 1.4s ease-in-out infinite;
+}
+@keyframes ap-rec-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
+}
+.ap-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ffffff;
+  display: inline-block;
+}
+
+/* File-injection success / needs-review field outlines (set inline as well) */
+.ap-injected { outline: 2px solid #15803d; outline-offset: 1px; }
+.ap-needs-review { outline: 2px dashed #f59e0b; outline-offset: 1px; }
+
+/* Click-to-select armed mode hint */
+.ap-pick-hint {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483646;
+  background: #0f172a;
+  color: #ffffff;
+  border-radius: 10px;
+  padding: 8px 16px;
+  font: 600 12.5px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  pointer-events: auto;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.35);
+}
