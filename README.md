@@ -18,6 +18,25 @@ pack**, **reminders, contacts and an interview log**, **backup / restore /
 CSV export**, **teach mode**, **file injection**, a **command palette**, and a
 **batch harvest** mode — see the feature list below.
 
+**v3.0.1 bugfix release.** Two defects reported against v3.0.0 are fixed:
+
+1. **Job context lost on the external application form.** The per-tab JD
+   context lived only in the service worker's memory, so it vanished whenever
+   the MV3 worker slept between the job page and the form page. Contexts are
+   now mirrored to `chrome.storage.session` (survives worker restarts, cleared
+   when the browser closes), hydrated back on every worker wake, inherited by
+   child tabs, and — when the form opens in a tab with no opener — resolved by
+   matching the page host against the job's apply URL (Workday/Greenhouse
+   flows), with a freshest-context-within-15-minutes fallback.
+2. **Resume parsing produced duplicated experiences / projects.** Standalone
+   date lines (common in PDF-extracted text) no longer spawn phantom
+   experience entries — they attach to the entry they belong to; wrapped
+   bullet continuation lines are no longer mistaken for new role/company
+   headers; project bullets extend the named project instead of each becoming
+   its own project; and `normalizeProfile` now merges duplicate
+   company+role entries, de-duplicates identical bullets, and drops
+   education/project/certification duplicates on every write path.
+
 ## Requirements
 
 - **Chrome 114 or newer** for the side panel (the manifest allows 111+; on
@@ -282,10 +301,10 @@ in Node.
 
 ## Honest limitations
 
-- **Tab context is in-memory** — per-tab context and JD/FORM badges are lost
-  when the browser restarts or the SW updates (History is persisted). The
-  context assumes the form belongs to the most recently detected job on
-  that tab. A **sleeping service worker locks the vault** (by design).
+- **Tab context is session-persisted (v3.0.1)** — per-tab context survives
+  service-worker sleep via `chrome.storage.session`, but is still cleared when
+  the browser restarts (History is persisted). A **sleeping service worker
+  locks the vault** (by design).
 - **Form detection is a heuristic** — it can miss heavily customized portals
   or briefly flag non-application pages; auto-fill only runs when you start
   it explicitly.
