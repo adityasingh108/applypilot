@@ -145,6 +145,103 @@ function setBadge(text) {
 const tabJobs = new Map();  // tabId -> { jd, applyUrl, sourceUrl, site, detectedAt, sessionId }
 const tabForms = new Map(); // tabId -> { fieldCount, at }
 
+// v3.0.1 fix ("lost memory on the external form page"): the two Maps above
+// are wiped every time the MV3 service worker sleeps (~30s idle) — which is
+// exactly the window between "JD page detected" and "Workday-style form
+// opened". Every mutation is now mirrored into chrome.storage.session
+// (survives SW restarts, cleared when the browser closes) and hydrated back
+// into the Maps on the next SW wake.
+const CTX_MAX_AGE_MS = 24 * 60 * 60 * 1000;     // drop contexts older than a day
+const CTX_FALLBACK_WINDOW_MS = 15 * 60 * 1000;  // freshest-context fallback window
+const CTX_JD_TEXT_CHARS = 20000;                // same cap the job history uses
+
+function sessionArea() {
+  try {
+    return (chrome.storage && chrome.storage.session) || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/** Shallow-serialize a Map (numeric tabId keys) into a plain object. */
+function mapToObj(map) {
+  const out = {};
+  for (const [k, v] of map) out[k] = v;
+  return out;
+}
+
+/** Mirror both Maps into chrome.storage.session (fire-and-forget, never throws). */
+function persistTabContexts() {
+  const area = sessionArea();
+  if (!area) return;
+  try {
+    const jobs = mapToObj(tabJobs);
+    // Cap the JD text so a handful of contexts stay far below the quota.
+    for (const ctx of Object.values(jobs)) {
+      if (ctx && ctx.jd && typeof ctx.jd.text === 'string' && ctx.jd.text.length > CTX_JD_TEXT_CHARS) {
+        ctx.jd = { ...ctx.jd, text: ctx.jd.text.slice(0, CTX_JD_TEXT_CHARS) };
+      }
+    }
+    const p = area.set({ apTabJobs: jobs, apTabForms: mapToObj(tabForms) });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (_e) { /* persistence must never break the SW */ }
+}
+
+/** Load persisted contexts back into the Maps on SW wake (runs once per wake). */
+async function hydrateTabContexts() {
+  const area = sessionArea();
+  if (!area) return;
+  try {
+    const { apTabJobs, apTabForms } = await area.get(['apTabJobs', 'apTabForms']);
+    const cutoff = Date.now() - CTX_MAX_AGE_MS;
+    for (const [k, v] of Object.entries(apTabJobs || {})) {
+      const id = Number(k);
+      if (!Number.isInteger(id) || !v || typeof v !== 'object') continue;
+      if (v.detectedAt && v.detectedAt < cutoff) continue; // stale — drop
+      if (!tabJobs.has(id)) tabJobs.set(id, v);
+    }
+    for (const [k, v] of Object.entries(apTabForms || {})) {
+      const id = Number(k);
+      if (!Number.isInteger(id) || !v || typeof v !== 'object') continue;
+      if (!tabForms.has(id)) tabForms.set(id, v);
+    }
+  } catch (_e) { /* hydration is best-effort */ }
+}
+
+const tabContextsReady = hydrateTabContexts(); // kicked off at every SW wake
+
+/**
+ * Resolve the job context for a tab: exact tabId first; then any context
+ * whose applyUrl host matches the page host (Workday/Greenhouse flows that
+ * open the form on a different origin); then the freshest context detected
+ * within the fallback window. This is what keeps the JD alive from the job
+ * page to the external application form even when the SW slept in between
+ * or the form opened in a tab without openerTabId.
+ */
+async function getJobContextForTab(tabId, url) {
+  await tabContextsReady;
+  if (tabId != null && tabJobs.has(tabId)) return tabJobs.get(tabId);
+  const host = hostOf(url);
+  if (host) {
+    let best = null;
+    for (const ctx of tabJobs.values()) {
+      const applyHost = hostOf(ctx && ctx.applyUrl);
+      if (applyHost && (applyHost === host || host.endsWith('.' + applyHost) || applyHost.endsWith('.' + host))) {
+        if (!best || (ctx.detectedAt || 0) > (best.detectedAt || 0)) best = ctx;
+      }
+    }
+    if (best) return best;
+  }
+  const cutoff = Date.now() - CTX_FALLBACK_WINDOW_MS;
+  let freshest = null;
+  for (const ctx of tabJobs.values()) {
+    if ((ctx.detectedAt || 0) >= cutoff && (!freshest || (ctx.detectedAt || 0) > (freshest.detectedAt || 0))) {
+      freshest = ctx;
+    }
+  }
+  return freshest;
+}
+
 /** Badge precedence: JD context over detected form. */
 function badgeFor(tabId) {
   if (tabJobs.has(tabId)) return 'JD';
@@ -244,6 +341,7 @@ function scanJdSafe(jdText, jdJsonLd) {
 async function handleJdDetected(jd, tabId) {
   try {
     if (!jd) return;
+    await tabContextsReady; // never persist before hydration has run
     await storageSet({ lastJD: jd }); // v1 compat
     const rawScan = scanJdSafe(jd.text, jd.jdJsonLd);
     const jdJsonLd = jd.jdJsonLd || null;
@@ -269,6 +367,7 @@ async function handleJdDetected(jd, tabId) {
         scan,
         jdJsonLd
       });
+      persistTabContexts(); // v3.0.1: survive SW sleep (job page → form page)
     }
     await persistJobHistory(jd, { scan, jdJsonLd });
     await updateBadgeForTab(tabId);
@@ -932,6 +1031,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const formTabId = sender && sender.tab ? sender.tab.id : null;
       if (formTabId != null && msg.fieldCount) {
         tabForms.set(formTabId, { fieldCount: Number(msg.fieldCount) || 0, at: Date.now() });
+        persistTabContexts(); // v3.0.1: form state survives SW sleep too
         updateBadgeForTab(formTabId); // JD badge takes precedence
         broadcastTabUpdate(formTabId, null);
       }
@@ -1200,8 +1300,13 @@ async function handleMessage(msg, sender) {
       }
 
       // Attach the tab's job context (may be null — auto-fill never guesses).
-      const jobContext = tabJobs.get(tab.id) || null;
-      if (jobContext) jobContext.sessionId = msg.sessionId || null;
+      // v3.0.1: resolves through the session-persisted contexts so the JD
+      // detected on the job page still applies on the external form page.
+      const jobContext = (await getJobContextForTab(tab.id, tab.url)) || null;
+      if (jobContext) {
+        jobContext.sessionId = msg.sessionId || null;
+        persistTabContexts(); // sessionId mutation must survive SW sleep
+      }
       // v3: teach-mode recipes for this host + the Q&A bank snapshot ride along.
       const recipes = await recipesForHost(hostOf(tab.url));
       const payload = {
@@ -2103,7 +2208,9 @@ async function handleMessage(msg, sender) {
       if (!tab || tab.id == null) {
         return { tabId: null, url: '', job: null, form: null, sessionId: null };
       }
-      const job = tabJobs.get(tab.id) || null;
+      // v3.0.1: same resilient resolution as AUTOFILL_START — the panel
+      // keeps showing the JD through the job page → form page navigation.
+      const job = (await getJobContextForTab(tab.id, tab.url || tab.pendingUrl || '')) || null;
       const form = tabForms.get(tab.id) || null;
       return {
         tabId: tab.id,
@@ -2119,6 +2226,7 @@ async function handleMessage(msg, sender) {
       const tab = await getActiveTab();
       if (tab && tab.id != null) {
         tabJobs.delete(tab.id);
+        persistTabContexts();
         await updateBadgeForTab(tab.id);
         await broadcastTabUpdate(tab.id, tab);
       }
@@ -2159,22 +2267,25 @@ chrome.commands?.onCommand?.addListener?.(async (command) => {
 
 try {
   chrome.tabs.onCreated?.addListener?.((tab) => {
-    try {
-      if (tab && tab.id != null && tab.openerTabId != null && tabJobs.has(tab.openerTabId)) {
-        const parent = tabJobs.get(tab.openerTabId);
-        // Inherit a COPY (Workday flows often open the application in a new tab).
-        tabJobs.set(tab.id, {
-          jd: parent.jd ? { ...parent.jd } : null,
-          applyUrl: parent.applyUrl || null,
-          sourceUrl: parent.sourceUrl || '',
-          site: parent.site || 'generic',
-          detectedAt: parent.detectedAt || Date.now(),
-          sessionId: null,
-          scan: parent.scan || null,           // v3: JD scan rides along
-          jdJsonLd: parent.jdJsonLd || null    // v3: JSON-LD X-Ray payload
-        });
-      }
-    } catch (_e) { /* never break on tab events */ }
+    tabContextsReady.then(() => {
+      try {
+        if (tab && tab.id != null && tab.openerTabId != null && tabJobs.has(tab.openerTabId)) {
+          const parent = tabJobs.get(tab.openerTabId);
+          // Inherit a COPY (Workday flows often open the application in a new tab).
+          tabJobs.set(tab.id, {
+            jd: parent.jd ? { ...parent.jd } : null,
+            applyUrl: parent.applyUrl || null,
+            sourceUrl: parent.sourceUrl || '',
+            site: parent.site || 'generic',
+            detectedAt: parent.detectedAt || Date.now(),
+            sessionId: null,
+            scan: parent.scan || null,           // v3: JD scan rides along
+            jdJsonLd: parent.jdJsonLd || null    // v3: JSON-LD X-Ray payload
+          });
+          persistTabContexts();
+        }
+      } catch (_e) { /* never break on tab events */ }
+    }).catch(() => {});
   });
 } catch (_e) { /* tabs API unavailable */ }
 
@@ -2183,6 +2294,11 @@ try {
     try {
       setBadge(badgeFor(info.tabId));
     } catch (_e) { /* cosmetic */ }
+    // Re-apply once hydrated contexts are in — the badge may have been
+    // computed against empty Maps in the first instants of a SW wake.
+    tabContextsReady.then(() => {
+      try { setBadge(badgeFor(info.tabId)); } catch (_e) { /* cosmetic */ }
+    }).catch(() => {});
     broadcastTabUpdate(info.tabId, null);
   });
 } catch (_e) { /* tabs API unavailable */ }
@@ -2203,6 +2319,7 @@ try {
   chrome.tabs.onRemoved?.addListener?.((tabId) => {
     tabJobs.delete(tabId);
     tabForms.delete(tabId);
+    persistTabContexts(); // keep the session mirror in sync
   });
 } catch (_e) { /* tabs API unavailable */ }
 
