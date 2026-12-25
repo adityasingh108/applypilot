@@ -1,0 +1,7 @@
+// ApplyPilot — background/service-worker.js
+// The message router. ALL chrome.* glue lives here (and in content/):
+// storage, tabs, scripting, downloads, badges, alarms, notifications, the
+// optional AI endpoint calls and the companion bridge. Pure logic (parsing,
+// tailoring, scoring, docx, grounding, crypto, QA bank) lives in ../core/*.js
+// which are Node-testable ES modules with no chrome/DOM access. The v3
+// multi-pass LLM pipeline lives in ./llm-pipeline.js.
