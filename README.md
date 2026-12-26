@@ -4,6 +4,26 @@ ApplyPilot is a Chrome extension (Manifest V3) that helps you tailor your resume
 to any job description, check your ATS score, auto-fill application forms, and
 track every application — all locally in your browser.
 
+**v3.1.0 — the "Tailor & Apply" guided flow.** The side panel's Home tab is now
+a single-card guided flow that runs from the job page to "Applied" in seven
+DOM-driven states: Pre-Tailor Overview (match ring, "Make fit with" picker,
+"Max fit" toggle, ⚡ Tailor & apply), animated tailoring progress, an
+interactive diff with per-edit keep/revert and figure verification ("Check
+this figure"), step-by-step autofill with a live "N to check" panel (unanswered
+questions with Type it / Select hints, CAPTCHA notice, "Said for you" with
+inline teach), an auto-detected Ready-to-send state, "Waiting for the page to
+confirm" when you hit Submit, and "Applied" — auto-recognized from the page's
+confirmation text or post-submit navigation, written straight into the Tracker
+with a daily-goal bar and an "Up next" queue. A new on-page **floating
+overlay** (`content/field-overlay.js`) anchors Shadow-DOM badges to fields
+(green "Filled" flashes, "Attaching resume… / Attached", amber
+"To check · <label>", "Submit here") and keeps the panel synced with every
+keystroke. The navigation is now a compact top bar —
+Brand | Home | Profile | Tracker | History | Settings — with the former
+Dashboard/Resume/Tailor/ATS/Jobs/Prep/Builder tabs under Profile (all deep
+links and palette commands still work). Everything runs 100% locally;
+bring-your-own-key or a local endpoint for the LLM passes.
+
 v2 turned the popup into a **side panel** (Chrome 114+), kept the job context
 when you navigate from a job posting to the application form (even across
 origins like Workday), recorded every visited job page in a **History** tab,
