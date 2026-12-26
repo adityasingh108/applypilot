@@ -32,8 +32,8 @@ import { chatCompletion, runTailorPipeline } from './llm-pipeline.js';
 
 const DEFAULT_SETTINGS = {
   aiEndpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
-  // default key provided by user — replace in Settings if rotated
-  aiKey: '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',
+  // Bring your own key — set it in Settings → AI. Stored in chrome.storage only.
+  aiKey: '',
   aiModel: 'qwen/qwen4-35b-a3b',
   autoFillEnabled: true,
   defaultTemplate: 'clean',
