@@ -23,6 +23,7 @@
    - Companion: local bridge URL + COMPANION_TEST.
    All settings-key sections persist via SAVE_SETTINGS (settings now also
    carries pausedDomains / dealbreakers / companionUrl).
+   v3.1: Preferences gains the editable daily application goal (dailyGoal).
    ============================================================================ */
 
 const DEFAULTS = {
@@ -36,6 +37,7 @@ const DEFAULTS = {
   activeVariantId: 'master',
   pausedDomains: [],
   dealbreakers: { minYoe: null, maxYoe: null, requireRemoteOk: false, targetCities: [], bannedStack: [], maxNoticeDays: null },
+  dailyGoal: 15,
   companionUrl: '',
   snapshotEvery: 25,
 };
@@ -117,6 +119,9 @@ export function renderSettingsTab(container, ctx) {
     '    </div></div>' +
     '  <div class="field"><label class="field-label">Weekly free tailor limit</label>' +
     '  <input type="number" id="set-quota" min="0" max="99" value="' + e(String(saved.quotaLimit)) + '"></div>' +
+    '  <div class="field"><label class="field-label">Daily application goal</label>' +
+    '  <input type="number" id="set-goal" min="1" max="100" value="' + e(String(saved.dailyGoal != null ? saved.dailyGoal : 15)) + '">' +
+    '  <div class="tiny muted">Shown on the Home tab after each application.</div></div>' +
     '</div>' +
 
     /* ---------- Domains (v3) ---------- */
@@ -263,6 +268,7 @@ export function renderSettingsTab(container, ctx) {
       defaultTemplate:
         (container.querySelector('#set-template input:checked') || {}).value || 'clean',
       quotaLimit: Math.max(0, Math.min(99, Number(container.querySelector('#set-quota').value) || 0)),
+      dailyGoal: Math.max(1, Math.min(100, Number(container.querySelector('#set-goal').value) || 15)),
       // v3
       pausedDomains: pausedDomains.slice(),
       companionUrl: container.querySelector('#set-companion-url').value.trim(),
