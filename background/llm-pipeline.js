@@ -17,8 +17,25 @@
 import { analyzeJD } from '../core/jd-analyzer.js';
 import { tailorResume } from '../core/tailor-engine.js';
 import {
-  sanitizeJDForLLM, buildExtractorPrompt, buildRewriterPrompt, buildCriticPrompt
+  sanitizeJDForLLM, buildExtractorPrompt, buildPageJobDetectionPrompt,
+  buildRewriterPrompt, buildCriticPrompt
 } from '../core/llm-prompts.js';
+
+/** Keyless AI is allowed only for loopback endpoints such as local Ollama. */
+export function isLocalAiEndpoint(endpoint) {
+  try {
+    const url = new URL(String(endpoint || ''));
+    return /^https?:$/.test(url.protocol) &&
+      (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+  } catch (_e) {
+    return false;
+  }
+}
+
+function canUseAi(settings) {
+  return !!(settings && settings.aiEndpoint &&
+    (settings.aiKey || isLocalAiEndpoint(settings.aiEndpoint)));
+}
 
 /**
  * POST to the configured OpenAI-compatible chat/completions endpoint.
@@ -26,22 +43,26 @@ import {
  * 30s AbortController timeout; any failure is non-fatal (callers fall back
  * to the local heuristic engine).
  */
-export async function chatCompletion(settings, messages, { maxTokens = 3000 } = {}) {
+export async function chatCompletion(settings, messages, {
+  maxTokens = 3000,
+  timeoutMs = isLocalAiEndpoint(settings && settings.aiEndpoint) ? 120000 : 30000
+} = {}) {
   const endpoint = /\/chat\/completions\/?$/.test(settings.aiEndpoint)
     ? settings.aiEndpoint
     : settings.aiEndpoint.replace(/\/$/, '') + '/chat/completions';
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 30000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const startedAt = Date.now();
   try {
+    const headers = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json'
+    };
+    if (settings.aiKey) headers.Authorization = `Bearer ${settings.aiKey}`;
     const resp = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${settings.aiKey}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      },
+      headers,
       body: JSON.stringify({
         model: settings.aiModel,
         messages,
@@ -99,6 +120,93 @@ function parseJsonObject(content) {
   } catch (_e) {
     return null;
   }
+}
+
+function normalizedTokens(text) {
+  return String(text || '').toLowerCase().match(/[a-z0-9+#]+/g) || [];
+}
+
+/**
+ * Use the configured model to detect a job posting in page text provided by
+ * an explicit user scan. Returned description text is checked against the
+ * page before it can enter the existing tailoring flow.
+ */
+export async function detectJobFromPage(settings, page) {
+  if (!canUseAi(settings)) {
+    const error = settings && settings.aiEndpoint
+      ? 'Add an API key for the remote AI endpoint, or use a local Ollama endpoint.'
+      : 'Configure an AI endpoint to use AI job detection.';
+    return { jd: null, error };
+  }
+
+  const sourceText = [
+    page && page.title ? `Page title: ${page.title}` : '',
+    page && page.heading ? `Page heading: ${page.heading}` : '',
+    page && page.text ? `Visible page text:\n${page.text}` : ''
+  ].filter(Boolean).join('\n');
+  const sanitized = sanitizeJDForLLM(sourceText);
+  if (sanitized.length < 250) {
+    return { jd: null, error: 'There is not enough readable page text to identify a job posting.' };
+  }
+
+  const response = await chatCompletion(settings, [
+    { role: 'user', content: buildPageJobDetectionPrompt(sanitized) }
+  ], { maxTokens: 1600 });
+  if (!response.ok) {
+    return { jd: null, error: `AI job detection failed: ${response.error}` };
+  }
+
+  const result = parseJsonObject(response.content);
+  const title = typeof result?.title === 'string' ? result.title.trim().slice(0, 120) : '';
+  let company = typeof result?.company === 'string' ? result.company.trim().slice(0, 120) : '';
+  const description = typeof result?.description === 'string' ? result.description.trim() : '';
+  const descriptionTokens = normalizedTokens(description);
+  const sourceTokens = normalizedTokens(sanitized);
+  const sourceTokenSet = new Set(sourceTokens);
+  let sourceIndex = 0;
+  let orderedMatches = 0;
+  for (const token of descriptionTokens) {
+    const matchIndex = sourceTokens.indexOf(token, sourceIndex);
+    if (matchIndex !== -1) {
+      orderedMatches += 1;
+      sourceIndex = matchIndex + 1;
+    }
+  }
+  const sourceCoverage = descriptionTokens.length ? orderedMatches / descriptionTokens.length : 0;
+  const titleTokens = normalizedTokens(title);
+  const titleCoverage = titleTokens.length
+    ? titleTokens.filter((token) => sourceTokenSet.has(token)).length / titleTokens.length
+    : 0;
+  const companyTokens = normalizedTokens(company);
+  const companyCoverage = companyTokens.length
+    ? companyTokens.filter((token) => sourceTokenSet.has(token)).length / companyTokens.length
+    : 0;
+  if (companyCoverage < 1) company = '';
+
+  if (result?.isJobPosting !== true || !title || titleCoverage < 1 ||
+      description.length < 250 || descriptionTokens.length < 40 || sourceCoverage < 0.9) {
+    return { jd: null, error: 'AI could not verify a source-backed job description on this page.' };
+  }
+
+  let url = '';
+  try {
+    url = new URL(String(page.url || '')).href;
+  } catch (_e) {
+    return { jd: null, error: 'Could not identify the current page URL.' };
+  }
+
+  return {
+    jd: {
+      title,
+      company,
+      text: description,
+      url,
+      site: 'generic',
+      detectedBy: 'ai',
+      applyUrl: null,
+      applyLinks: []
+    }
+  };
 }
 
 /** Parse the critic reply: {"verdicts":[{editIndex, pass, note}]}. */
@@ -160,7 +268,7 @@ function localResult(profile, jdText, passes) {
  */
 export async function runTailorPipeline({ settings, profile, jdText }) {
   const passes = { extractor: false, rewriter: false, critic: false };
-  if (!settings || !settings.aiEndpoint || !settings.aiKey) {
+  if (!canUseAi(settings)) {
     return localResult(profile, jdText, passes);
   }
 

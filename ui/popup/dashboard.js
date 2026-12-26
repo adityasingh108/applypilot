@@ -135,7 +135,7 @@ function renderContextCard(container, ctx) {
       '  </div>' +
       '  <div class="empty" style="padding:14px 8px">' +
       '    <div class="empty-title">No job detected on this tab</div>' +
-      '    <div class="empty-sub">Open a job posting (LinkedIn, Indeed, Naukri, Internshala, Workday\u2026) and it will appear here.</div>' +
+      '    <div class="empty-sub">Open a job posting and scan it. If local detection misses it, AI can inspect the page text using your configured endpoint.</div>' +
       '    <button class="btn btn-outline btn-sm" id="ctx-analyze">Detect now</button>' +
       '  </div>' +
       '</div>';
@@ -144,10 +144,10 @@ function renderContextCard(container, ctx) {
       analyze.addEventListener('click', (ev) => {
         ctx.setBusy(ev.currentTarget, (async () => {
           try {
-            await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });
+            const resp = await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });
             await ctx.refreshTabContext();
             if (!ctx.activeTab || !ctx.activeTab.job) {
-              ctx.toast('No job posting detected on this tab \u2014 open a job page and it will appear here.', 'info', 5000);
+              ctx.toast((resp && (resp.error || resp.aiError)) || 'No job posting detected on this tab \u2014 open a job page and scan again.', 'info', 6000);
             }
           } catch (err) {
             ctx.toast('Analyze failed: ' + err.message, 'error');
@@ -188,6 +188,7 @@ function renderContextCard(container, ctx) {
     '  <div class="job-detect">' +
     '    <div class="jd-title">' + e(jd.title || 'Untitled role') + '</div>' +
     '    <div class="job-meta mt-4">' + e(jd.company || 'Unknown company') + '</div>' +
+    (jd.detectedBy === 'ai' ? '    <div class="tiny muted mt-4">AI detected from page text</div>' : '') +
     (hasForm
       ? '<div class="ctx-form-line">\uD83E\uDDEA Application form detected \u2014 <b>' + fieldCount + '</b> field' +
         (fieldCount === 1 ? '' : 's') + ' ready to auto-fill</div>'

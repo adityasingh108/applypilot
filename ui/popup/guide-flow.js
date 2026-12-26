@@ -210,7 +210,7 @@ async function renderOverview(c, ctx) {
       '<div class="empty" style="box-shadow:none;padding:10px 0">' +
       '<span class="empty-emoji">\uD83D\uDD0D</span>' +
       '<div class="empty-title">No job on this page yet</div>' +
-      '<div class="empty-sub">Browse to a job posting, or scan the page now.</div>' +
+      '<div class="empty-sub">Browse to a job posting, or scan now. If local detection misses it, AI can inspect the page text using your configured endpoint.</div>' +
       '<button class="btn btn-primary btn-sm" id="gf-analyze">Analyze this page</button>' +
       '</div></div>';
     const btn = c.querySelector('#gf-analyze');
@@ -219,7 +219,7 @@ async function renderOverview(c, ctx) {
       try {
         const resp = await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });
         if (resp && resp.type === 'JD_NONE') {
-          ctx.toast('No job description found on this page.', 'info');
+          ctx.toast(resp.error || resp.aiError || 'No job description found on this page.', 'info', 6000);
         }
         await ctx.refreshTabContext();
       } catch (err) {
@@ -247,7 +247,7 @@ async function renderOverview(c, ctx) {
     '      <div class="gf-jobtitle">' + e(title) + '</div>' +
     '      <div class="gf-jobsub">' + e(company || '—') + (loc ? ' \u00B7 ' + e(loc) : '') + '</div>' +
     '    </div>' +
-    '    <span class="gf-pill-onpage"><span class="gf-dot"></span>On this page</span>' +
+    '    <span class="gf-pill-onpage"><span class="gf-dot"></span>' + (jd.detectedBy === 'ai' ? 'AI detected' : 'On this page') + '</span>' +
     '  </div>' +
     '</div>' +
 

@@ -126,7 +126,11 @@ action or recent job).
 5. **Skills gap analysis + job fit** — detect the job posting on the active
    tab (LinkedIn, Indeed, Naukri, Internshala, Workday + a generic fallback),
    see your match percentage and named skill gaps, and tailor to it in one
-   click. The Jobs tab also shows a **demo job feed** (clearly labeled).
+   click. If local detection misses a posting, **Analyze this page** can use
+   the configured AI endpoint to extract its role and source-backed
+   description; the result enters the same tailoring flow. This AI fallback is
+   user-triggered, not run on every page you visit. The Jobs tab also shows a
+   **demo job feed** (clearly labeled).
 6. **Per-tab job context that survives navigation (v2)** — the detected job
    follows the tab across origins; child tabs inherit a copy; the toolbar
    badge shows **JD** / **FORM**.
@@ -257,6 +261,20 @@ action or recent job).
   or any OpenAI-compatible provider) and press **Test connection**. Until
   you do, tailoring automatically uses the local heuristic engine, which
   needs no key and runs entirely on your machine.
+- **Run AI locally with Ollama** — install Ollama, then download a model if
+  you do not already have one: `ollama pull llama3.1`. In
+  **Settings → AI backend**, choose **Use local
+  Ollama** and press **Test connection**. The preset uses
+  `http://localhost:11434/v1` and `llama3.1:latest`; no API key is needed for
+  loopback endpoints. Ollama serves the OpenAI-compatible response directly
+  to the extension, so no cloud AI service or separate ApplyPilot server is
+  involved. Keep Ollama running while using AI features.
+- **AI job detection** — when local page detection misses, explicitly choose
+  **Analyze this page**. ApplyPilot then sends the page title, heading and
+  visible text to your configured endpoint. The model must return a job
+  description grounded in that page text before it can be used for tailoring.
+  Passive browsing does not send page content to the AI endpoint. With the
+  Ollama preset, this extracted content stays on your device.
 - The key is stored locally, is **only ever sent to the endpoint configured
   in Settings**, and **never leaves via backup export, companion posts or
   content scripts**.
@@ -293,7 +311,9 @@ jobs to `jobHistory`.
 
 UI → SW highlights (v3): `TAILOR` (response `{sessionId, edits
 (source/needsVerification/criticNote), tailoredResume, passes, jdScan,
-engine}`), `GENERATE_AND_INJECT`, `GET_PREP_PACK`, `HARVEST_TABS`, the vault
+engine}`), `ANALYZE_PAGE_REQ` (local scan first; an AI-backed page-text
+extraction is attempted only when the user requests analysis and local
+detection misses), `GENERATE_AND_INJECT`, `GET_PREP_PACK`, `HARVEST_TABS`, the vault
 family (`VAULT_INIT / VAULT_UNLOCK / VAULT_LOCK / VAULT_STATUS /
 VAULT_GET / VAULT_PUT / VAULT_DELETE / VAULT_GENERATE`), the Q&A family
 (`GET_QA_BANK / SAVE_QA_ENTRY / DELETE_QA_ENTRY`), `GET_BACKUP /

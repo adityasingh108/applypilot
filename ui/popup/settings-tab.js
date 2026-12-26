@@ -87,18 +87,19 @@ export function renderSettingsTab(container, ctx) {
     '<div class="card">' +
     '  <div class="card-head"><h2 class="card-title">AI backend</h2><span class="badge badge-gray">optional</span></div>' +
     '  <div class="field"><label class="field-label">Endpoint (OpenAI-compatible)</label>' +
-    '  <input type="url" id="set-endpoint" value="' + e(saved.aiEndpoint) + '" placeholder="https://api.openai.com/v1"></div>' +
+    '  <input type="url" id="set-endpoint" value="' + e(saved.aiEndpoint) + '" placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"></div>' +
     '  <div class="field"><label class="field-label">API key</label>' +
-    '  <input type="password" id="set-key" value="' + e(saved.aiKey) + '" placeholder="sk-\u2026 (stored locally, never hardcoded)">' +
-    '  <div class="field-warning">\u26A0\uFE0F A default key was embedded at build time \u2014 replace or rotate it here if you share this build.</div></div>' +
+    '  <input type="password" id="set-key" value="' + e(saved.aiKey) + '" placeholder="Required for remote endpoints; blank for local Ollama">' +
+    '  <div class="hint">Stored locally and sent only to the configured endpoint. Keyless access is allowed for localhost.</div></div>' +
     '  <div class="field"><label class="field-label">Model</label>' +
     '  <input type="text" id="set-model" value="' + e(saved.aiModel) + '" placeholder="gpt-4o-mini"></div>' +
     '  <div class="row">' +
+    '    <button class="btn btn-outline btn-sm" id="set-local-ollama">Use local Ollama</button>' +
     '    <button class="btn btn-outline btn-sm" id="set-test">Test connection</button>' +
     '    <span id="set-test-status" class="tiny muted"></span>' +
     '  </div>' +
     '  <div class="ai-status-line" id="set-ai-status"></div>' +
-    '  <div class="hint">Leave empty to use the built-in local heuristic engine. On any AI error ApplyPilot falls back to heuristics automatically.</div>' +
+    '  <div class="hint">For local AI, install Ollama, pull the selected model, choose Use local Ollama, then Test connection. AI job detection sends extracted page text only after you choose Analyze this page. With Ollama, requests stay on this device.</div>' +
     '</div>' +
 
     /* ---------- Preferences ---------- */
@@ -296,6 +297,15 @@ export function renderSettingsTab(container, ctx) {
     })());
   });
 
+  container.querySelector('#set-local-ollama').addEventListener('click', () => {
+    container.querySelector('#set-endpoint').value = 'http://localhost:11434/v1';
+    container.querySelector('#set-key').value = '';
+    container.querySelector('#set-model').value = 'llama3.1:latest';
+    const status = container.querySelector('#set-test-status');
+    status.className = 'tiny muted';
+    status.textContent = 'Local Ollama selected. Click Test connection to save and check it.';
+  });
+
   container.querySelector('#set-test').addEventListener('click', (ev) => {
     const status = container.querySelector('#set-test-status');
     const settings = collect();
@@ -306,11 +316,11 @@ export function renderSettingsTab(container, ctx) {
       renderAiStatus();
       const startedAt = Date.now();
       try {
-        if (!settings.aiEndpoint || !settings.aiKey) {
+        if (!settings.aiEndpoint) {
           aiTest = { ok: false };
           renderAiStatus();
           status.className = 'tiny muted';
-          status.textContent = 'No endpoint or key configured \u2014 local engine active.';
+          status.textContent = 'No endpoint configured \u2014 local heuristic engine active.';
           return;
         }
         // Save the endpoint settings first so the SW tests what is in the form.

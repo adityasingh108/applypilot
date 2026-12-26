@@ -50,7 +50,8 @@ export function sanitizeJDForLLM(jdText) {
 
 /** Wrap sanitized JD text in the untrusted-data delimiters. */
 function jdBlock(sanitizedJD) {
-  return '<jd>\n' + String(sanitizedJD ?? '') + '\n</jd>';
+  const data = String(sanitizedJD ?? '').replace(/<\/jd\s*>/gi, '< /jd>');
+  return '<jd>\n' + data + '\n</jd>';
 }
 
 // ---------------------------------------------------------------------------
@@ -76,6 +77,24 @@ export function buildExtractorPrompt(sanitizedJD) {
     'Return ONLY valid JSON: {"title":string,"company":string,"seniority":string,"mustHaves":[string],"niceToHaves":[string],"skills":[string],"years":number|null}. No prose, no code fences.',
     '',
     jdBlock(sanitizedJD)
+  ].join('\n');
+}
+
+/**
+ * Extract a job posting from page text supplied after an explicit user scan.
+ * The model must return a source-backed description rather than summarize it.
+ * @param {string} pageText sanitized page title, heading and visible text
+ * @returns {string} prompt (expects pure JSON back)
+ */
+export function buildPageJobDetectionPrompt(pageText) {
+  return [
+    INJECTION_HEADER,
+    '',
+    'Determine whether the page text below contains an actual job posting.',
+    'If it does, extract the role title and company only when stated, and copy the job description wording from the page. Do not summarize, invent, or infer details. If there is no clear job posting, set isJobPosting to false and description to an empty string.',
+    'Return ONLY valid JSON: {"isJobPosting":boolean,"title":string,"company":string,"description":string}. No prose, no code fences.',
+    '',
+    jdBlock(pageText)
   ].join('\n');
 }
 

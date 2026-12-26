@@ -24,7 +24,9 @@ import { findDuplicate } from '../core/dedup.js';
 import { encryptJson, decryptJson } from '../core/crypto.js';
 import { sanitizeJDForLLM, buildDraftAnswerPrompt } from '../core/llm-prompts.js';
 // v3 multi-pass LLM pipeline (extractor → rewriter → critic).
-import { chatCompletion, runTailorPipeline } from './llm-pipeline.js';
+import {
+  chatCompletion, detectJobFromPage, isLocalAiEndpoint, runTailorPipeline
+} from './llm-pipeline.js';
 
 // ---------------------------------------------------------------------------
 // Storage helpers (chrome.storage.local, key-based)
@@ -982,10 +984,59 @@ async function analyzeActiveTab() {
   }
   result = result || { type: 'JD_NONE' };
   // On-demand scans feed the same tab-context state machine as passive ones.
-  if (result.type === 'JD_DETECTED' && result.jd) {
-    await handleJdDetected(result.jd, tab.id);
+  const localJd = result.type === 'JD_DETECTED' && result.jd && result.jd.text
+    ? result.jd
+    : null;
+  const localTitle = String(localJd && localJd.title || '').trim();
+  const genericTitle = /^(careers?|jobs?|job openings?|open positions?|opportunities|join us|work with us)(?:\s*[|—-].*)?$/i;
+  if (localJd && localTitle && !genericTitle.test(localTitle)) {
+    await handleJdDetected(localJd, tab.id);
+    return result;
   }
-  return result;
+
+  // AI page reading is only triggered by an explicit Analyze action. Passive
+  // page visits stay local and never send page contents to the configured API.
+  let page;
+  try {
+    const injections = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: () => {
+        const roots = Array.from(document.querySelectorAll('main, article, [role="main"]'));
+        const textOf = (element) => String(element && (element.innerText || element.textContent) || '').trim();
+        const root = roots
+          .map((element) => ({ element, text: textOf(element) }))
+          .filter((candidate) => candidate.text.length > 250)
+          .sort((a, b) => b.text.length - a.text.length)[0];
+        const heading = document.querySelector('h1');
+        return {
+          title: document.title || '',
+          heading: textOf(heading).replace(/\s+/g, ' ').slice(0, 300),
+          text: (root ? root.text : textOf(document.body)).slice(0, 20000),
+          url: location.href
+        };
+      }
+    });
+    page = (injections || [])
+      .map((injection) => injection && injection.result)
+      .filter((candidate) => candidate && typeof candidate.text === 'string' && candidate.text.length > 250)
+      .sort((a, b) => b.text.length - a.text.length)[0];
+  } catch (_e) {
+    return { type: 'JD_NONE', error: 'Could not read this page for AI detection.' };
+  }
+
+  const aiResult = await detectJobFromPage(settings, page || {});
+  if (aiResult.jd) {
+    await handleJdDetected(aiResult.jd, tab.id);
+    return { type: 'JD_DETECTED', jd: aiResult.jd, detectionMethod: 'ai' };
+  }
+  if (localJd) {
+    await handleJdDetected(localJd, tab.id);
+    return { ...result, aiError: aiResult.error };
+  }
+  return {
+    type: 'JD_NONE',
+    aiError: aiResult.error || 'AI did not identify a job posting on this page.'
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1490,12 +1541,20 @@ async function handleMessage(msg, sender) {
 
     case 'AI_TEST': {
       const settings = await getSettings();
-      if (!settings.aiEndpoint || !settings.aiKey) {
+      if (!settings.aiEndpoint) {
         return {
           ok: false,
           model: settings.aiModel || '',
           latencyMs: 0,
-          message: 'Local engine active (no endpoint configured)'
+          message: 'No AI endpoint configured.'
+        };
+      }
+      if (!settings.aiKey && !isLocalAiEndpoint(settings.aiEndpoint)) {
+        return {
+          ok: false,
+          model: settings.aiModel || '',
+          latencyMs: 0,
+          message: 'An API key is required for remote AI endpoints.'
         };
       }
       return aiTestConnection(settings);
@@ -2194,7 +2253,7 @@ async function handleMessage(msg, sender) {
       const question = String(msg.question || msg.fieldLabel || '');
 
       // LLM path — JD sanitized first (prompt-injection defense), header set.
-      if (settings.aiEndpoint && settings.aiKey) {
+      if (settings.aiEndpoint && (settings.aiKey || isLocalAiEndpoint(settings.aiEndpoint))) {
         let sanitized = '';
         try {
           sanitized = sanitizeJDForLLM(jdText);

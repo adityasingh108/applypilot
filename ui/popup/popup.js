@@ -12,6 +12,11 @@
    VAULT_DELETE_CRED, GET_BACKUP, RESTORE_BACKUP, EXPORT_CSV, COMPANION_TEST
 
    Shapes used by this UI (the SW agent is being told to implement these):
+     {type:"ANALYZE_PAGE_REQ"}                 -> {type:"JD_DETECTED", jd,
+                                                  detectionMethod?} or
+                                                  {type:"JD_NONE", aiError?,
+                                                   error?}
+        (local detection first; AI reads page text only after this user action)
      {type:"IMPORT_RESUME_TEXT", text}        -> resp {ok, profile}   (heuristic
         parse happens in core via SW; UI shows confirm before overwriting)
      {type:"EXPORT_DOCX", sessionId?}         -> resp {ok}            (sessionId
