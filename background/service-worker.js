@@ -49,6 +49,7 @@ const DEFAULT_SETTINGS = {
     bannedStack: [],
     maxNoticeDays: null
   },
+  dailyGoal: 15,
   companionUrl: '',
   snapshotEvery: 25
 };
@@ -946,7 +947,7 @@ function buildResumeFilename(profile, job) {
 // Page analysis (with lazy content-script injection)
 // ---------------------------------------------------------------------------
 
-const CONTENT_FILES = ['content/job-detector.js', 'content/auto-fill.js'];
+const CONTENT_FILES = ['content/job-detector.js', 'content/auto-fill.js', 'content/field-overlay.js'];
 
 async function injectContentScripts(tabId) {
   for (const file of CONTENT_FILES) {
@@ -1012,6 +1013,51 @@ function fitScore(profile, jdText) {
 // Message router
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// v3.1 guided flow state: per-tab aggregated field snapshots + submit times.
+// Maps survive until the SW sleeps; the panel re-polls GUIDE_GET_FIELDS on
+// focus and the content scripts re-report on every change, so a cold SW
+// heals itself within one interaction.
+// ---------------------------------------------------------------------------
+
+const guideFields = new Map(); // tabId -> { fields:[], captcha:[], at }
+const guideSubmits = new Map(); // tabId -> ts of last submit click
+
+/** Merge a frame's snapshot into the tab's aggregate + push to the panel. */
+function handleGuideFieldsChanged(msg, sender) {
+  try {
+    const tabId = sender && sender.tab ? sender.tab.id : null;
+    if (tabId == null) return;
+    const frameId = (sender && sender.frameId) || 0;
+    const prev = guideFields.get(tabId) || { frames: {}, captcha: [] };
+    prev.frames = prev.frames || {};
+    prev.frames[frameId] = Array.isArray(msg.fields) ? msg.fields : [];
+    const captcha = Array.isArray(msg.captcha) ? msg.captcha : [];
+    if (msg.frameTop) prev.captcha = captcha; // top frame owns the CAPTCHA view
+    const fields = [];
+    Object.keys(prev.frames).forEach((fid) => {
+      fields.push(...prev.frames[fid]);
+    });
+    prev.fields = fields;
+    prev.at = Date.now();
+    guideFields.set(tabId, { fields: prev.fields, captcha: prev.captcha, at: prev.at });
+    // keep the raw frames bookkeeping off the wire
+    const snap = guideFields.get(tabId);
+    broadcastToPanel({
+      type: 'GUIDE_FIELDS_UPDATED',
+      tabId,
+      fields: snap.fields,
+      captcha: snap.captcha
+    });
+  } catch (_e) { /* never break the SW for a broadcast */ }
+}
+
+// Drop guide caches when a tab goes away or navigates (fresh page = fresh form).
+chrome.tabs.onRemoved?.addListener?.((tabId) => {
+  guideFields.delete(tabId);
+  guideSubmits.delete(tabId);
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // ---- Notification messages (content script -> SW, no response expected) ----
   switch (msg && msg.type) {
@@ -1045,6 +1091,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         chrome.runtime.sendMessage(msg).catch(() => {});
       } catch (_e) { /* popup closed — ignore */ }
       return false;
+    case 'GUIDE_FIELDS_CHANGED': {
+      // v3.1 guided flow: a frame's field snapshot — aggregate per tab and
+      // push GUIDE_FIELDS_UPDATED to the side panel.
+      handleGuideFieldsChanged(msg, sender);
+      return false;
+    }
+    case 'GUIDE_SUBMIT_CLICKED': {
+      const sTabId = sender && sender.tab ? sender.tab.id : null;
+      if (sTabId != null) {
+        guideSubmits.set(sTabId, Date.now());
+        try {
+          broadcastToPanel({ type: 'GUIDE_SUBMIT_CLICKED', tabId: sTabId });
+        } catch (_e) { /* panel closed */ }
+      }
+      return false;
+    }
+    case 'GUIDE_APPLIED': {
+      const aTabId = sender && sender.tab ? sender.tab.id : null;
+      try {
+        broadcastToPanel({ type: 'GUIDE_APPLIED', tabId: aTabId });
+      } catch (_e) { /* panel closed */ }
+      return false;
+    }
     case 'TEACH_RECORDED': {
       // v3 teach mode: merge the recorded recipe per domain, then tell the
       // panel (RECIPE_SAVED) so it can refresh its recipe list.
@@ -1140,8 +1209,15 @@ async function handleMessage(msg, sender) {
       // every JD that goes to the wire (see ./llm-pipeline.js).
       const { edits, passes, engine } = await runTailorPipeline({ settings, profile, jdText });
 
+      // v3.1 guided flow: "Max fit" OFF = light keyword alignment only
+      // (add-keyword / summary edits); ON = deep bullet rewrites too.
+      let pipelineEdits = edits;
+      if (msg.maxFit === false && Array.isArray(edits)) {
+        pipelineEdits = edits.filter((ed) => ed && (ed.type === 'add-keyword' || ed.type === 'summary'));
+      }
+
       // Grounding on BOTH engines: source chips + needs-verification flags.
-      let grounded = edits;
+      let grounded = pipelineEdits;
       try {
         grounded = addSources(edits, profile) || edits;
       } catch (_e) { /* grounding is enrichment, never fatal */ }
@@ -1331,9 +1407,12 @@ async function handleMessage(msg, sender) {
     }
 
     case 'FIT_SCORE': {
-      const { profile } = await storageGet('profile');
-      if (!profile) return { error: 'No resume saved yet.' };
-      return fitScore(normalizeProfile(profile), String(msg.jdText || ''));
+      // v3.1: msg.profile (a tailored resume from a session) lets the guided
+      // flow compute the projected score — computed locally, nothing leaves
+      // the browser.
+      const resume = msg.profile || (await storageGet('profile')).profile;
+      if (!resume) return { error: 'No resume saved yet.' };
+      return fitScore(normalizeProfile(resume), String(msg.jdText || ''));
     }
 
     // ---------------- Contract additions ----------------
@@ -2173,6 +2252,50 @@ async function handleMessage(msg, sender) {
     }
 
     // ---------------- v2: visited-job history (§3) ----------------
+    // ---------------- v3.1: guided flow relay ----------------
+    case 'GUIDE_GET_FIELDS': {
+      const tab = await getActiveTab();
+      if (!tab || tab.id == null) return { fields: [], captcha: [] };
+      const snap = guideFields.get(tab.id) || null;
+      if (!snap) return { fields: [], captcha: [] };
+      return {
+        fields: snap.fields,
+        captcha: snap.captcha,
+        at: snap.at
+      };
+    }
+
+    case 'GUIDE_SCROLL': {
+      const sTab = await getActiveTab();
+      if (!sTab || sTab.id == null) return { error: 'No active tab.' };
+      const payload = {
+        type: 'GUIDE_SCROLL',
+        mode: msg.mode === 'submit' ? 'submit' : 'field',
+        fieldKey: String(msg.fieldKey || ''),
+        label: String(msg.label || '')
+      };
+      try {
+        await chrome.tabs.sendMessage(sTab.id, payload);
+        return { ok: true };
+      } catch (_e) {
+        try {
+          await injectContentScripts(sTab.id);
+          await chrome.tabs.sendMessage(sTab.id, payload);
+          return { ok: true };
+        } catch (_e2) {
+          return { error: 'Could not reach this page. Reload it and try again.' };
+        }
+      }
+    }
+
+    case 'OPEN_URL': {
+      // v3.1 guided flow "Up next" queue.
+      const url = String(msg.url || '');
+      if (!/^https?:/i.test(url)) return { error: 'Not a valid URL.' };
+      await chrome.tabs.create({ url });
+      return { ok: true };
+    }
+
     case 'GET_HISTORY': {
       const { jobHistory } = await storageGet('jobHistory');
       return { jobs: jobHistory || [] };
