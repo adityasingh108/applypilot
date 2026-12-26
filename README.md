@@ -18,6 +18,14 @@ pack**, **reminders, contacts and an interview log**, **backup / restore /
 CSV export**, **teach mode**, **file injection**, a **command palette**, and a
 **batch harvest** mode — see the feature list below.
 
+**v3.0.2 security release.** The extension no longer ships any embedded
+API key. Tailoring uses a **bring-your-own-key** model: you paste your own
+AI key in **Settings → AI backend** (it is stored only in your browser's
+`chrome.storage.local`). Two release archives that contained a build-time
+key were removed from the repository, and the default key was blanked in
+the source. **If you still have an older zip or checkout, treat any key
+inside it as compromised and rotate it with your AI provider.**
+
 **v3.0.1 bugfix release.** Two defects reported against v3.0.0 are fixed:
 
 1. **Job context lost on the external application form.** The per-tab JD
@@ -224,10 +232,11 @@ action or recent job).
   The v3 pipeline runs up to four passes (extract / rewrite / ground /
   critique) with a 30 s timeout per call; any failure falls back to the
   **local heuristic engine**, which runs entirely on your machine.
-- **A default API key was embedded at build time** so the build works out of
-  the box. If you share this build with anyone, **replace or rotate the key
-  first** — the embedded key ships inside the extension and must be treated
-  as public.
+- **Bring your own key** — there is no embedded API key. Open **Settings →
+  AI backend**, paste your own key for the configured endpoint (NVIDIA NIM
+  or any OpenAI-compatible provider) and press **Test connection**. Until
+  you do, tailoring automatically uses the local heuristic engine, which
+  needs no key and runs entirely on your machine.
 - The key is stored locally, is **only ever sent to the endpoint configured
   in Settings**, and **never leaves via backup export, companion posts or
   content scripts**.
@@ -308,8 +317,9 @@ in Node.
 - **Form detection is a heuristic** — it can miss heavily customized portals
   or briefly flag non-application pages; auto-fill only runs when you start
   it explicitly.
-- **Key rotation** — the embedded default API key ships inside the
-  extension. Treat it as public and rotate it before sharing the build.
+- **Key handling** — no key ships with the extension; you supply your own in
+  Settings and it never leaves your browser except to the AI endpoint you
+  configured.
 - **PDF import is best-effort** — only the PDF text layer is extracted;
   scanned/image-only PDFs will not parse (paste the text instead).
 - **File injection is best-effort** — DataTransfer drops are synthetic and
