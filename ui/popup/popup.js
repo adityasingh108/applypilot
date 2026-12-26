@@ -32,7 +32,7 @@
                                                   jdAnalysis, firstSeen, lastSeen,
                                                   visits, scan?, jdJsonLd?}]}
      {type:"DELETE_HISTORY_ITEM", id}         -> resp {ok}
-     {type:"CLEAR_HISTORY"}                   -> resp {ok}
+     {type:"CLEAR_HISTORY"}                    -> resp {ok}
      {type:"CLEAR_TAB_CONTEXT"}               -> resp {ok}
      --- v3 ---
      {type:"GET_VARIANTS"}                    -> resp {variants:[{id,name,hasProfile}],
@@ -48,7 +48,7 @@
      {type:"GET_QA_BANK"}                     -> resp {entries:[{id,key,label,answer,
                                                   updatedAt,usageCount}]}
      {type:"SAVE_QA_ENTRY", entry}            -> resp {ok}
-     {type:"DELETE_QA_ENTRY", id}             -> resp {ok}
+     {type:"DELETE_QA_ENTRY", id}              -> resp {ok}
      {type:"HARVEST_TABS"}                    -> resp {results:[{tabId,url,title,jd,
                                                   analysis,fit,gaps,duplicateOf,scan}],
                                                   failed:[{tabId,reason}]}
@@ -62,12 +62,12 @@
      {type:"VAULT_UNLOCK", passphrase}        -> resp {ok, credentials}
      {type:"VAULT_LOCK"}                      -> resp {ok}
      {type:"VAULT_ADD_CRED", cred}            -> resp {ok, id} (requires unlocked)
-     {type:"VAULT_DELETE_CRED", id}           -> resp {ok}
+     {type:"VAULT_DELETE_CRED", id}            -> resp {ok}
      {type:"GET_BACKUP"}                      -> resp full dump {profile, variants,
                                                   applications, tailorSessions,
                                                   jobHistory, qaBank, settings,
                                                   recipes, exportedAt, version}
-     {type:"RESTORE_BACKUP", json}            -> resp {ok, counts:{...}, errors:[...]}
+     {type:"RESTORE_BACKUP", json}             -> resp {ok, counts:{...}, errors:[...]}
      {type:"EXPORT_CSV"}                      -> resp {csv}
      {type:"COMPANION_TEST"}                  -> resp {ok, message}
      TAILOR resp now also carries: {passes:{extractor,rewriter,critic}, jdScan,
@@ -85,16 +85,12 @@
    Everything else is exactly the v1 message API from EXTENSION_CONTRACT.md.
    ============================================================================ */
 
-import { renderDashboard, refreshDashboardContext } from './dashboard.js';
-import { renderResumeTab } from './resume-tab.js';
-import { renderTailorTab } from './tailor-tab.js';
-import { renderAtsTab } from './ats-tab.js';
-import { renderJobsTab } from './jobs-tab.js';
+import { refreshDashboardContext } from './dashboard.js';
 import { renderTrackerTab } from './tracker-tab.js';
 import { renderHistoryTab } from './history-tab.js';
-import { renderPrepTab } from './prep-tab.js';
-import { renderBuilderTab } from './builder-tab.js';
 import { renderSettingsTab } from './settings-tab.js';
+import { renderGuideFlow, refreshGuideFlow, handleGuideBroadcast } from './guide-flow.js';
+import { renderProfileHub, setActiveSub } from './profile-hub.js';
 import { initPalette, openPalette, closePalette } from './palette.js';
 
 /* ------------------------------------------------------------------ */
@@ -119,40 +115,23 @@ const DEFAULT_SETTINGS = {
     bannedStack: [],
     maxNoticeDays: null,
   },
+  dailyGoal: 15,
   companionUrl: '',
   snapshotEvery: 25,
 };
 
 const TABS = [
   {
-    id: 'dashboard',
-    label: 'Dashboard',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>',
-    render: renderDashboard,
+    id: 'guide',
+    label: 'Home',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V21h5v-6h4v6h5V9.5"/></svg>',
+    render: renderGuideFlow,
   },
   {
-    id: 'resume',
-    label: 'Resume',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6"/><line x1="9" y1="13" x2="16" y2="13"/><line x1="9" y1="17" x2="16" y2="17"/></svg>',
-    render: renderResumeTab,
-  },
-  {
-    id: 'tailor',
-    label: 'Tailor',
-    icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l2 5 5 2-5 2-2 5-2-5-5-2 5-2z"/><circle cx="19" cy="17.5" r="1.6"/><circle cx="16.5" cy="20.5" r="1.1"/></svg>',
-    render: renderTailorTab,
-  },
-  {
-    id: 'ats',
-    label: 'ATS Score',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 15a8 8 0 0 1 16 0"/><line x1="12" y1="15" x2="16.5" y2="9.5"/><line x1="3" y1="19" x2="21" y2="19"/></svg>',
-    render: renderAtsTab,
-  },
-  {
-    id: 'jobs',
-    label: 'Jobs',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/><line x1="3" y1="13" x2="21" y2="13"/></svg>',
-    render: renderJobsTab,
+    id: 'profile',
+    label: 'Profile',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.5-6.5 8-6.5s8 2.5 8 6.5"/></svg>',
+    render: renderProfileHub,
   },
   {
     id: 'tracker',
@@ -163,20 +142,8 @@ const TABS = [
   {
     id: 'history',
     label: 'History',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
     render: renderHistoryTab,
-  },
-  {
-    id: 'prep',
-    label: 'Prep',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="7" x2="15" y2="7"/><line x1="9" y1="11" x2="15" y2="11"/></svg>',
-    render: renderPrepTab,
-  },
-  {
-    id: 'builder',
-    label: 'Builder',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="9" x2="9" y2="21"/></svg>',
-    render: renderBuilderTab,
   },
   {
     id: 'settings',
@@ -185,6 +152,14 @@ const TABS = [
     render: renderSettingsTab,
   },
 ];
+
+/* Legacy rail ids (pre-v3.1) map into the Profile hub so existing
+   navigate('resume' | 'tailor' | 'ats' | 'jobs' | 'prep' | 'builder' |
+   'dashboard') calls from other tabs and the command palette keep working. */
+const HUB_SUBTABS = {
+  dashboard: 'overview', resume: 'resume', tailor: 'tailor', ats: 'ats',
+  jobs: 'jobs', prep: 'prep', builder: 'builder', overview: 'overview'
+};
 
 /* ------------------------------------------------------------------ */
 /* Shared helpers (passed to every tab via ctx)                        */
@@ -379,7 +354,7 @@ let prefill = null; // { tab, ...payload } — consumed by the target tab on ren
 /* track which tab the user is looking at and refresh reactively.      */
 /* ------------------------------------------------------------------ */
 
-let activeTabId = 'dashboard'; // which panel tab is currently rendered
+let activeTabId = 'guide'; // which panel tab is currently rendered
 
 let tabContext = {
   tabId: null,
@@ -411,7 +386,13 @@ async function refreshTabContext() {
 
 /** Re-render the dashboard's live context card — only if it is on screen. */
 function refreshDashboardIfVisible() {
-  if (activeTabId !== 'dashboard') return;
+  if (activeTabId === 'guide') {
+    try {
+      refreshGuideFlow(ctx); // Home (guided flow) live context hook
+    } catch (_) { /* mid-render — the next full render catches up */ }
+    return;
+  }
+  if (activeTabId !== 'profile') return;
   const view = document.getElementById('view');
   if (!view) return;
   try {
@@ -540,7 +521,16 @@ function renderRail(activeId) {
 }
 
 function navigate(tabId) {
-  const tab = TABS.find((t) => t.id === tabId) || TABS[0];
+  let id = tabId;
+  // Legacy tab ids route into the Profile hub (v3.1 top-bar restructure).
+  if (HUB_SUBTABS[id] && !TABS.some((t) => t.id === id)) {
+    setActiveSub(HUB_SUBTABS[id]);
+    id = 'profile';
+  } else if (HUB_SUBTABS[id]) {
+    setActiveSub(HUB_SUBTABS[id]);
+    id = 'profile';
+  }
+  const tab = TABS.find((t) => t.id === id) || TABS[0];
   activeTabId = tab.id;
   renderRail(tab.id);
 
@@ -558,9 +548,9 @@ function navigate(tabId) {
     const retry = view.querySelector('#ap-retry');
     if (retry) retry.addEventListener('click', () => navigate(tab.id));
   }
-  // Landing on the dashboard always re-syncs the live tab context (the panel
-  // may have been sitting on another section while the user browsed).
-  if (tab.id === 'dashboard') refreshTabContext();
+  // Landing on Home always re-syncs the live tab context (the panel may
+  // have been sitting on another section while the user browsed).
+  if (tab.id === 'guide') refreshTabContext();
 }
 
 /* ------------------------------------------------------------------ */
@@ -572,6 +562,17 @@ function navigate(tabId) {
 // direct content-script copies (sender.tab set) so toasts are not doubled.
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
   chrome.runtime.onMessage.addListener((msg, sender) => {
+    // v3.1: guided-flow events arrive both directly from content scripts
+    // (sender.tab set) and relayed by the SW — route them first, then fall
+    // through to the classic no-tab handling below.
+    try {
+      if (msg && typeof msg === 'object' &&
+          (msg.type === 'GUIDE_FIELDS_UPDATED' || msg.type === 'GUIDE_SUBMIT_CLICKED' ||
+           msg.type === 'GUIDE_APPLIED' || msg.type === 'AUTOFILL_DONE' ||
+           msg.type === 'AUTOFILL_BLOCKED')) {
+        handleGuideBroadcast(msg, sender);
+      }
+    } catch (_) { /* guide flow must never break the panel */ }
     if (!msg || typeof msg !== 'object' || (sender && sender.tab)) return;
     switch (msg.type) {
       case 'AUTOFILL_PROGRESS':
@@ -621,8 +622,8 @@ window.addEventListener('focus', () => {
 /* ------------------------------------------------------------------ */
 
 async function init() {
-  renderRail('dashboard');
-  navigate('dashboard');
+  renderRail('guide');
+  navigate('guide');
   // v3: command palette — Ctrl+Shift+K listener + actions over these tabs.
   initPalette(ctx, TABS);
   try {
@@ -640,7 +641,7 @@ async function init() {
   if (!chromeRuntimeAvailable()) {
     toast('Running outside Chrome \u2014 data shown is a local preview.', 'info');
   } else {
-    navigate('dashboard');
+    navigate('guide');
   }
 }
 
