@@ -1,5 +1,44 @@
 # Changelog
 
+## 3.1.0 — "Tailor & Apply" guided flow
+
+**A unified, DOM-driven side-panel flow from job page to "Applied".**
+
+- **Home tab (guided flow)** — a single-column card flow that replaces the
+  old dashboard as the landing view, with seven automatic states:
+  1. Pre-Tailor Overview (job card, SVG match ring, "You have X of Y top
+     skills", JD accordion, "Make fit with" resume picker, "Max fit" toggle,
+     ⚡ Tailor & apply CTA)
+  2. Animated tailoring progress (scan-line resume animation, rotating
+     status lines, "Matching skills" pills, Cancel)
+  3. Interactive diff (edits grouped by resume section, word-level inline
+     diff, "New duty"/"Check this figure" badges, per-edit
+     keep/revert + "Show original", score delta, "Use N edits")
+  4. Step-by-step autofill ("N to check") — live progress squares,
+     unanswered required questions with Type it/Select hints, CAPTCHA
+     notice, "All questions" list, "Said for you" with inline
+     "Wrong?" teach, Take me there
+  5. Ready to send (auto-detected when every required field is filled)
+  6. Waiting for the page to confirm (fires when you click Submit)
+  7. Applied (auto-detected from confirmation text or post-submit
+     navigation; writes the Tracker, daily goal bar, "Up next" queue)
+- **On-page floating overlay** (`content/field-overlay.js`) — Shadow-DOM
+  isolated badges anchored to fields: green "Filled" flashes,
+  "Attaching resume…/Attached" on file inputs, amber
+  "To check · <label>", "Submit here". Repositioned on scroll/resize.
+- **Live sync** — every input/change event on the page (user typing or
+  auto-fill) updates the panel instantly; submit clicks and
+  "application submitted"-style confirmation text drive states 6→7.
+- **Top bar navigation** — Brand | Home | Profile | Tracker | History |
+  Settings; the old Dashboard/Resume/Tailor/ATS/Jobs/Prep/Builder tabs
+  live under Profile (all deep links and palette commands still work).
+- **Settings** — new editable daily application goal (default 15).
+- **Max fit** — off = light keyword alignment (add-keyword/summary
+  edits), on = deep bullet-level tailoring.
+- 100% local: fit scoring, field detection and state transitions are all
+  in-browser; the LLM (bring-your-own-key or local endpoint) is only used
+  by the existing tailoring pipeline.
+
 ## 3.0.2 — Security release
 
 **Remove embedded API key from the codebase and release artifacts.**
