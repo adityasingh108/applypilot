@@ -1,0 +1,482 @@
+[33mcommit 7ce2d7c599515ad2d67310cd86c99f0019af7986[m[33m ([m[1;36mHEAD -> [m[1;32mmaster[m[33m)[m
+Author: adityasingh108 <adityasingh78085@gmail.com>
+Date:   Sun Dec 27 03:18:58 2026 +0530
+
+    feat: add local Ollama AI integration
+    
+    Route AI detection and tailoring through a keyless localhost Ollama endpoint, add local settings preset, and retain safe fallbacks.
+    
+    Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+
+[1mdiff --git a/README.md b/README.md[m
+[1mindex e5f4769..bc9b715 100644[m
+[1m--- a/README.md[m
+[1m+++ b/README.md[m
+[36m@@ -126,7 +126,11 @@[m [maction or recent job).[m
+ 5. **Skills gap analysis + job fit** — detect the job posting on the active[m
+    tab (LinkedIn, Indeed, Naukri, Internshala, Workday + a generic fallback),[m
+    see your match percentage and named skill gaps, and tailor to it in one[m
+[31m-   click. The Jobs tab also shows a **demo job feed** (clearly labeled).[m
+[32m+[m[32m   click. If local detection misses a posting, **Analyze this page** can use[m
+[32m+[m[32m   the configured AI endpoint to extract its role and source-backed[m
+[32m+[m[32m   description; the result enters the same tailoring flow. This AI fallback is[m
+[32m+[m[32m   user-triggered, not run on every page you visit. The Jobs tab also shows a[m
+[32m+[m[32m   **demo job feed** (clearly labeled).[m
+ 6. **Per-tab job context that survives navigation (v2)** — the detected job[m
+    follows the tab across origins; child tabs inherit a copy; the toolbar[m
+    badge shows **JD** / **FORM**.[m
+[36m@@ -257,6 +261,20 @@[m [maction or recent job).[m
+   or any OpenAI-compatible provider) and press **Test connection**. Until[m
+   you do, tailoring automatically uses the local heuristic engine, which[m
+   needs no key and runs entirely on your machine.[m
+[32m+[m[32m- **Run AI locally with Ollama** — install Ollama, then download a model if[m
+[32m+[m[32m  you do not already have one: `ollama pull llama3.1`. In[m
+[32m+[m[32m  **Settings → AI backend**, choose **Use local[m
+[32m+[m[32m  Ollama** and press **Test connection**. The preset uses[m
+[32m+[m[32m  `http://localhost:11434/v1` and `llama3.1:latest`; no API key is needed for[m
+[32m+[m[32m  loopback endpoints. Ollama serves the OpenAI-compatible response directly[m
+[32m+[m[32m  to the extension, so no cloud AI service or separate ApplyPilot server is[m
+[32m+[m[32m  involved. Keep Ollama running while using AI features.[m
+[32m+[m[32m- **AI job detection** — when local page detection misses, explicitly choose[m
+[32m+[m[32m  **Analyze this page**. ApplyPilot then sends the page title, heading and[m
+[32m+[m[32m  visible text to your configured endpoint. The model must return a job[m
+[32m+[m[32m  description grounded in that page text before it can be used for tailoring.[m
+[32m+[m[32m  Passive browsing does not send page content to the AI endpoint. With the[m
+[32m+[m[32m  Ollama preset, this extracted content stays on your device.[m
+ - The key is stored locally, is **only ever sent to the endpoint configured[m
+   in Settings**, and **never leaves via backup export, companion posts or[m
+   content scripts**.[m
+[36m@@ -293,7 +311,9 @@[m [mjobs to `jobHistory`.[m
+ [m
+ UI → SW highlights (v3): `TAILOR` (response `{sessionId, edits[m
+ (source/needsVerification/criticNote), tailoredResume, passes, jdScan,[m
+[31m-engine}`), `GENERATE_AND_INJECT`, `GET_PREP_PACK`, `HARVEST_TABS`, the vault[m
+[32m+[m[32mengine}`), `ANALYZE_PAGE_REQ` (local scan first; an AI-backed page-text[m
+[32m+[m[32mextraction is attempted only when the user requests analysis and local[m
+[32m+[m[32mdetection misses), `GENERATE_AND_INJECT`, `GET_PREP_PACK`, `HARVEST_TABS`, the vault[m
+ family (`VAULT_INIT / VAULT_UNLOCK / VAULT_LOCK / VAULT_STATUS /[m
+ VAULT_GET / VAULT_PUT / VAULT_DELETE / VAULT_GENERATE`), the Q&A family[m
+ (`GET_QA_BANK / SAVE_QA_ENTRY / DELETE_QA_ENTRY`), `GET_BACKUP /[m
+[1mdiff --git a/background/llm-pipeline.js b/background/llm-pipeline.js[m
+[1mindex d500dc7..bae11d9 100644[m
+[1m--- a/background/llm-pipeline.js[m
+[1m+++ b/background/llm-pipeline.js[m
+[36m@@ -17,31 +17,52 @@[m
+ import { analyzeJD } from '../core/jd-analyzer.js';[m
+ import { tailorResume } from '../core/tailor-engine.js';[m
+ import {[m
+[31m-  sanitizeJDForLLM, buildExtractorPrompt, buildRewriterPrompt, buildCriticPrompt[m
+[32m+[m[32m  sanitizeJDForLLM, buildExtractorPrompt, buildPageJobDetectionPrompt,[m
+[32m+[m[32m  buildRewriterPrompt, buildCriticPrompt[m
+ } from '../core/llm-prompts.js';[m
+ [m
+[32m+[m[32m/** Keyless AI is allowed only for loopback endpoints such as local Ollama. */[m
+[32m+[m[32mexport function isLocalAiEndpoint(endpoint) {[m
+[32m+[m[32m  try {[m
+[32m+[m[32m    const url = new URL(String(endpoint || ''));[m
+[32m+[m[32m    return /^https?:$/.test(url.protocol) &&[m
+[32m+[m[32m      (url.hostname === 'localhost' || url.hostname === '127.0.0.1');[m
+[32m+[m[32m  } catch (_e) {[m
+[32m+[m[32m    return false;[m
+[32m+[m[32m  }[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32mfunction canUseAi(settings) {[m
+[32m+[m[32m  return !!(settings && settings.aiEndpoint &&[m
+[32m+[m[32m    (settings.aiKey || isLocalAiEndpoint(settings.aiEndpoint)));[m
+[32m+[m[32m}[m
+[32m+[m
+ /**[m
+  * POST to the configured OpenAI-compatible chat/completions endpoint.[m
+  * Returns {ok:true, content, latencyMs} or {ok:false, error, latencyMs}.[m
+  * 30s AbortController timeout; any failure is non-fatal (callers fall back[m
+  * to the local heuristic engine).[m
+  */[m
+[31m-export async function chatCompletion(settings, messages, { maxTokens = 3000 } = {}) {[m
+[32m+[m[32mexport async function chatCompletion(settings, messages, {[m
+[32m+[m[32m  maxTokens = 3000,[m
+[32m+[m[32m  timeoutMs = isLocalAiEndpoint(settings && settings.aiEndpoint) ? 120000 : 30000[m
+[32m+[m[32m} = {}) {[m
+   const endpoint = /\/chat\/completions\/?$/.test(settings.aiEndpoint)[m
+     ? settings.aiEndpoint[m
+     : settings.aiEndpoint.replace(/\/$/, '') + '/chat/completions';[m
+ [m
+   const controller = new AbortController();[m
+[31m-  const timeout = setTimeout(() => controller.abort(), 30000);[m
+[32m+[m[32m  const timeout = setTimeout(() => controller.abort(), timeoutMs);[m
+   const startedAt = Date.now();[m
+   try {[m
+[32m+[m[32m    const headers = {[m
+[32m+[m[32m      'Content-Type': 'application/json',[m
+[32m+[m[32m      Accept: 'application/json'[m
+[32m+[m[32m    };[m
+[32m+[m[32m    if (settings.aiKey) headers.Authorization = `Bearer ${settings.aiKey}`;[m
+     const resp = await fetch(endpoint, {[m
+       method: 'POST',[m
+[31m-      headers: {[m
+[31m-        Authorization: `Bearer ${settings.aiKey}`,[m
+[31m-        'Content-Type': 'application/json',[m
+[31m-        Accept: 'application/json'[m
+[31m-      },[m
+[32m+[m[32m      headers,[m
+       body: JSON.stringify({[m
+         model: settings.aiModel,[m
+         messages,[m
+[36m@@ -101,6 +122,93 @@[m [mfunction parseJsonObject(content) {[m
+   }[m
+ }[m
+ [m
+[32m+[m[32mfunction normalizedTokens(text) {[m
+[32m+[m[32m  return String(text || '').toLowerCase().match(/[a-z0-9+#]+/g) || [];[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m/**[m
+[32m+[m[32m * Use the configured model to detect a job posting in page text provided by[m
+[32m+[m[32m * an explicit user scan. Returned description text is checked against the[m
+[32m+[m[32m * page before it can enter the existing tailoring flow.[m
+[32m+[m[32m */[m
+[32m+[m[32mexport async function detectJobFromPage(settings, page) {[m
+[32m+[m[32m  if (!canUseAi(settings)) {[m
+[32m+[m[32m    const error = settings && settings.aiEndpoint[m
+[32m+[m[32m      ? 'Add an API key for the remote AI endpoint, or use a local Ollama endpoint.'[m
+[32m+[m[32m      : 'Configure an AI endpoint to use AI job detection.';[m
+[32m+[m[32m    return { jd: null, error };[m
+[32m+[m[32m  }[m
+[32m+[m
+[32m+[m[32m  const sourceText = [[m
+[32m+[m[32m    page && page.title ? `Page title: ${page.title}` : '',[m
+[32m+[m[32m    page && page.heading ? `Page heading: ${page.heading}` : '',[m
+[32m+[m[32m    page && page.text ? `Visible page text:\n${page.text}` : ''[m
+[32m+[m[32m  ].filter(Boolean).join('\n');[m
+[32m+[m[32m  const sanitized = sanitizeJDForLLM(sourceText);[m
+[32m+[m[32m  if (sanitized.length < 250) {[m
+[32m+[m[32m    return { jd: null, error: 'There is not enough readable page text to identify a job posting.' };[m
+[32m+[m[32m  }[m
+[32m+[m
+[32m+[m[32m  const response = await chatCompletion(settings, [[m
+[32m+[m[32m    { role: 'user', content: buildPageJobDetectionPrompt(sanitized) }[m
+[32m+[m[32m  ], { maxTokens: 1600 });[m
+[32m+[m[32m  if (!response.ok) {[m
+[32m+[m[32m    return { jd: null, error: `AI job detection failed: ${response.error}` };[m
+[32m+[m[32m  }[m
+[32m+[m
+[32m+[m[32m  const result = parseJsonObject(response.content);[m
+[32m+[m[32m  const title = typeof result?.title === 'string' ? result.title.trim().slice(0, 120) : '';[m
+[32m+[m[32m  let company = typeof result?.company === 'string' ? result.company.trim().slice(0, 120) : '';[m
+[32m+[m[32m  const description = typeof result?.description === 'string' ? result.description.trim() : '';[m
+[32m+[m[32m  const descriptionTokens = normalizedTokens(description);[m
+[32m+[m[32m  const sourceTokens = normalizedTokens(sanitized);[m
+[32m+[m[32m  const sourceTokenSet = new Set(sourceTokens);[m
+[32m+[m[32m  let sourceIndex = 0;[m
+[32m+[m[32m  let orderedMatches = 0;[m
+[32m+[m[32m  for (const token of descriptionTokens) {[m
+[32m+[m[32m    const matchIndex = sourceTokens.indexOf(token, sourceIndex);[m
+[32m+[m[32m    if (matchIndex !== -1) {[m
+[32m+[m[32m      orderedMatches += 1;[m
+[32m+[m[32m      sourceIndex = matchIndex + 1;[m
+[32m+[m[32m    }[m
+[32m+[m[32m  }[m
+[32m+[m[32m  const sourceCoverage = descriptionTokens.length ? orderedMatches / descriptionTokens.length : 0;[m
+[32m+[m[32m  const titleTokens = normalizedTokens(title);[m
+[32m+[m[32m  const titleCoverage = titleTokens.length[m
+[32m+[m[32m    ? titleTokens.filter((token) => sourceTokenSet.has(token)).length / titleTokens.length[m
+[32m+[m[32m    : 0;[m
+[32m+[m[32m  const companyTokens = normalizedTokens(company);[m
+[32m+[m[32m  const companyCoverage = companyTokens.length[m
+[32m+[m[32m    ? companyTokens.filter((token) => sourceTokenSet.has(token)).length / companyTokens.length[m
+[32m+[m[32m    : 0;[m
+[32m+[m[32m  if (companyCoverage < 1) company = '';[m
+[32m+[m
+[32m+[m[32m  if (result?.isJobPosting !== true || !title || titleCoverage < 1 ||[m
+[32m+[m[32m      description.length < 250 || descriptionTokens.length < 40 || sourceCoverage < 0.9) {[m
+[32m+[m[32m    return { jd: null, error: 'AI could not verify a source-backed job description on this page.' };[m
+[32m+[m[32m  }[m
+[32m+[m
+[32m+[m[32m  let url = '';[m
+[32m+[m[32m  try {[m
+[32m+[m[32m    url = new URL(String(page.url || '')).href;[m
+[32m+[m[32m  } catch (_e) {[m
+[32m+[m[32m    return { jd: null, error: 'Could not identify the current page URL.' };[m
+[32m+[m[32m  }[m
+[32m+[m
+[32m+[m[32m  return {[m
+[32m+[m[32m    jd: {[m
+[32m+[m[32m      title,[m
+[32m+[m[32m      company,[m
+[32m+[m[32m      text: description,[m
+[32m+[m[32m      url,[m
+[32m+[m[32m      site: 'generic',[m
+[32m+[m[32m      detectedBy: 'ai',[m
+[32m+[m[32m      applyUrl: null,[m
+[32m+[m[32m      applyLinks: [][m
+[32m+[m[32m    }[m
+[32m+[m[32m  };[m
+[32m+[m[32m}[m
+[32m+[m
+ /** Parse the critic reply: {"verdicts":[{editIndex, pass, note}]}. */[m
+ function parseVerdicts(content) {[m
+   const parsed = parseJsonObject(content);[m
+[36m@@ -160,7 +268,7 @@[m [mfunction localResult(profile, jdText, passes) {[m
+  */[m
+ export async function runTailorPipeline({ settings, profile, jdText }) {[m
+   const passes = { extractor: false, rewriter: false, critic: false };[m
+[31m-  if (!settings || !settings.aiEndpoint || !settings.aiKey) {[m
+[32m+[m[32m  if (!canUseAi(settings)) {[m
+     return localResult(profile, jdText, passes);[m
+   }[m
+ [m
+[1mdiff --git a/background/service-worker.js b/background/service-worker.js[m
+[1mindex 1d0435c..bf75666 100644[m
+[1m--- a/background/service-worker.js[m
+[1m+++ b/background/service-worker.js[m
+[36m@@ -24,7 +24,9 @@[m [mimport { findDuplicate } from '../core/dedup.js';[m
+ import { encryptJson, decryptJson } from '../core/crypto.js';[m
+ import { sanitizeJDForLLM, buildDraftAnswerPrompt } from '../core/llm-prompts.js';[m
+ // v3 multi-pass LLM pipeline (extractor → rewriter → critic).[m
+[31m-import { chatCompletion, runTailorPipeline } from './llm-pipeline.js';[m
+[32m+[m[32mimport {[m
+[32m+[m[32m  chatCompletion, detectJobFromPage, isLocalAiEndpoint, runTailorPipeline[m
+[32m+[m[32m} from './llm-pipeline.js';[m
+ [m
+ // ---------------------------------------------------------------------------[m
+ // Storage helpers (chrome.storage.local, key-based)[m
+[36m@@ -982,10 +984,59 @@[m [masync function analyzeActiveTab() {[m
+   }[m
+   result = result || { type: 'JD_NONE' };[m
+   // On-demand scans feed the same tab-context state machine as passive ones.[m
+[31m-  if (result.type === 'JD_DETECTED' && result.jd) {[m
+[31m-    await handleJdDetected(result.jd, tab.id);[m
+[32m+[m[32m  const localJd = result.type === 'JD_DETECTED' && result.jd && result.jd.text[m
+[32m+[m[32m    ? result.jd[m
+[32m+[m[32m    : null;[m
+[32m+[m[32m  const localTitle = String(localJd && localJd.title || '').trim();[m
+[32m+[m[32m  const genericTitle = /^(careers?|jobs?|job openings?|open positions?|opportunities|join us|work with us)(?:\s*[|—-].*)?$/i;[m
+[32m+[m[32m  if (localJd && localTitle && !genericTitle.test(localTitle)) {[m
+[32m+[m[32m    await handleJdDetected(localJd, tab.id);[m
+[32m+[m[32m    return result;[m
+[32m+[m[32m  }[m
+[32m+[m
+[32m+[m[32m  // AI page reading is only triggered by an explicit Analyze action. Passive[m
+[32m+[m[32m  // page visits stay local and never send page contents to the configured API.[m
+[32m+[m[32m  let page;[m
+[32m+[m[32m  try {[m
+[32m+[m[32m    const injections = await chrome.scripting.executeScript({[m
+[32m+[m[32m      target: { tabId: tab.id, allFrames: true },[m
+[32m+[m[32m      func: () => {[m
+[32m+[m[32m        const roots = Array.from(document.querySelectorAll('main, article, [role="main"]'));[m
+[32m+[m[32m        const textOf = (element) => String(element && (element.innerText || element.textContent) || '').trim();[m
+[32m+[m[32m        const root = roots[m
+[32m+[m[32m          .map((element) => ({ element, text: textOf(element) }))[m
+[32m+[m[32m          .filter((candidate) => candidate.text.length > 250)[m
+[32m+[m[32m          .sort((a, b) => b.text.length - a.text.length)[0];[m
+[32m+[m[32m        const heading = document.querySelector('h1');[m
+[32m+[m[32m        return {[m
+[32m+[m[32m          title: document.title || '',[m
+[32m+[m[32m          heading: textOf(heading).replace(/\s+/g, ' ').slice(0, 300),[m
+[32m+[m[32m          text: (root ? root.text : textOf(document.body)).slice(0, 20000),[m
+[32m+[m[32m          url: location.href[m
+[32m+[m[32m        };[m
+[32m+[m[32m      }[m
+[32m+[m[32m    });[m
+[32m+[m[32m    page = (injections || [])[m
+[32m+[m[32m      .map((injection) => injection && injection.result)[m
+[32m+[m[32m      .filter((candidate) => candidate && typeof candidate.text === 'string' && candidate.text.length > 250)[m
+[32m+[m[32m      .sort((a, b) => b.text.length - a.text.length)[0];[m
+[32m+[m[32m  } catch (_e) {[m
+[32m+[m[32m    return { type: 'JD_NONE', error: 'Could not read this page for AI detection.' };[m
+[32m+[m[32m  }[m
+[32m+[m
+[32m+[m[32m  const aiResult = await detectJobFromPage(settings, page || {});[m
+[32m+[m[32m  if (aiResult.jd) {[m
+[32m+[m[32m    await handleJdDetected(aiResult.jd, tab.id);[m
+[32m+[m[32m    return { type: 'JD_DETECTED', jd: aiResult.jd, detectionMethod: 'ai' };[m
+[32m+[m[32m  }[m
+[32m+[m[32m  if (localJd) {[m
+[32m+[m[32m    await handleJdDetected(localJd, tab.id);[m
+[32m+[m[32m    return { ...result, aiError: aiResult.error };[m
+   }[m
+[31m-  return result;[m
+[32m+[m[32m  return {[m
+[32m+[m[32m    type: 'JD_NONE',[m
+[32m+[m[32m    aiError: aiResult.error || 'AI did not identify a job posting on this page.'[m
+[32m+[m[32m  };[m
+ }[m
+ [m
+ // ---------------------------------------------------------------------------[m
+[36m@@ -1490,12 +1541,20 @@[m [masync function handleMessage(msg, sender) {[m
+ [m
+     case 'AI_TEST': {[m
+       const settings = await getSettings();[m
+[31m-      if (!settings.aiEndpoint || !settings.aiKey) {[m
+[32m+[m[32m      if (!settings.aiEndpoint) {[m
+[32m+[m[32m        return {[m
+[32m+[m[32m          ok: false,[m
+[32m+[m[32m          model: settings.aiModel || '',[m
+[32m+[m[32m          latencyMs: 0,[m
+[32m+[m[32m          message: 'No AI endpoint configured.'[m
+[32m+[m[32m        };[m
+[32m+[m[32m      }[m
+[32m+[m[32m      if (!settings.aiKey && !isLocalAiEndpoint(settings.aiEndpoint)) {[m
+         return {[m
+           ok: false,[m
+           model: settings.aiModel || '',[m
+           latencyMs: 0,[m
+[31m-          message: 'Local engine active (no endpoint configured)'[m
+[32m+[m[32m          message: 'An API key is required for remote AI endpoints.'[m
+         };[m
+       }[m
+       return aiTestConnection(settings);[m
+[36m@@ -2194,7 +2253,7 @@[m [masync function handleMessage(msg, sender) {[m
+       const question = String(msg.question || msg.fieldLabel || '');[m
+ [m
+       // LLM path — JD sanitized first (prompt-injection defense), header set.[m
+[31m-      if (settings.aiEndpoint && settings.aiKey) {[m
+[32m+[m[32m      if (settings.aiEndpoint && (settings.aiKey || isLocalAiEndpoint(settings.aiEndpoint))) {[m
+         let sanitized = '';[m
+         try {[m
+           sanitized = sanitizeJDForLLM(jdText);[m
+[1mdiff --git a/core/llm-prompts.js b/core/llm-prompts.js[m
+[1mindex 480ed46..662f7ab 100644[m
+[1m--- a/core/llm-prompts.js[m
+[1m+++ b/core/llm-prompts.js[m
+[36m@@ -50,7 +50,8 @@[m [mexport function sanitizeJDForLLM(jdText) {[m
+ [m
+ /** Wrap sanitized JD text in the untrusted-data delimiters. */[m
+ function jdBlock(sanitizedJD) {[m
+[31m-  return '<jd>\n' + String(sanitizedJD ?? '') + '\n</jd>';[m
+[32m+[m[32m  const data = String(sanitizedJD ?? '').replace(/<\/jd\s*>/gi, '< /jd>');[m
+[32m+[m[32m  return '<jd>\n' + data + '\n</jd>';[m
+ }[m
+ [m
+ // ---------------------------------------------------------------------------[m
+[36m@@ -79,6 +80,24 @@[m [mexport function buildExtractorPrompt(sanitizedJD) {[m
+   ].join('\n');[m
+ }[m
+ [m
+[32m+[m[32m/**[m
+[32m+[m[32m * Extract a job posting from page text supplied after an explicit user scan.[m
+[32m+[m[32m * The model must return a source-backed description rather than summarize it.[m
+[32m+[m[32m * @param {string} pageText sanitized page title, heading and visible text[m
+[32m+[m[32m * @returns {string} prompt (expects pure JSON back)[m
+[32m+[m[32m */[m
+[32m+[m[32mexport function buildPageJobDetectionPrompt(pageText) {[m
+[32m+[m[32m  return [[m
+[32m+[m[32m    INJECTION_HEADER,[m
+[32m+[m[32m    '',[m
+[32m+[m[32m    'Determine whether the page text below contains an actual job posting.',[m
+[32m+[m[32m    'If it does, extract the role title and company only when stated, and copy the job description wording from the page. Do not summarize, invent, or infer details. If there is no clear job posting, set isJobPosting to false and description to an empty string.',[m
+[32m+[m[32m    'Return ONLY valid JSON: {"isJobPosting":boolean,"title":string,"company":string,"description":string}. No prose, no code fences.',[m
+[32m+[m[32m    '',[m
+[32m+[m[32m    jdBlock(pageText)[m
+[32m+[m[32m  ].join('\n');[m
+[32m+[m[32m}[m
+[32m+[m
+ /**[m
+  * Pass 2 — rewrite the candidate's resume, grounded strictly in the profile.[m
+  * @param {object|string} profileJson resume model (or its JSON)[m
+[1mdiff --git a/ui/popup/dashboard.js b/ui/popup/dashboard.js[m
+[1mindex 84c8c1b..9d9cbf1 100644[m
+[1m--- a/ui/popup/dashboard.js[m
+[1m+++ b/ui/popup/dashboard.js[m
+[36m@@ -135,7 +135,7 @@[m [mfunction renderContextCard(container, ctx) {[m
+       '  </div>' +[m
+       '  <div class="empty" style="padding:14px 8px">' +[m
+       '    <div class="empty-title">No job detected on this tab</div>' +[m
+[31m-      '    <div class="empty-sub">Open a job posting (LinkedIn, Indeed, Naukri, Internshala, Workday\u2026) and it will appear here.</div>' +[m
+[32m+[m[32m      '    <div class="empty-sub">Open a job posting and scan it. If local detection misses it, AI can inspect the page text using your configured endpoint.</div>' +[m
+       '    <button class="btn btn-outline btn-sm" id="ctx-analyze">Detect now</button>' +[m
+       '  </div>' +[m
+       '</div>';[m
+[36m@@ -144,10 +144,10 @@[m [mfunction renderContextCard(container, ctx) {[m
+       analyze.addEventListener('click', (ev) => {[m
+         ctx.setBusy(ev.currentTarget, (async () => {[m
+           try {[m
+[31m-            await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });[m
+[32m+[m[32m            const resp = await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });[m
+             await ctx.refreshTabContext();[m
+             if (!ctx.activeTab || !ctx.activeTab.job) {[m
+[31m-              ctx.toast('No job posting detected on this tab \u2014 open a job page and it will appear here.', 'info', 5000);[m
+[32m+[m[32m              ctx.toast((resp && (resp.error || resp.aiError)) || 'No job posting detected on this tab \u2014 open a job page and scan again.', 'info', 6000);[m
+             }[m
+           } catch (err) {[m
+             ctx.toast('Analyze failed: ' + err.message, 'error');[m
+[36m@@ -188,6 +188,7 @@[m [mfunction renderContextCard(container, ctx) {[m
+     '  <div class="job-detect">' +[m
+     '    <div class="jd-title">' + e(jd.title || 'Untitled role') + '</div>' +[m
+     '    <div class="job-meta mt-4">' + e(jd.company || 'Unknown company') + '</div>' +[m
+[32m+[m[32m    (jd.detectedBy === 'ai' ? '    <div class="tiny muted mt-4">AI detected from page text</div>' : '') +[m
+     (hasForm[m
+       ? '<div class="ctx-form-line">\uD83E\uDDEA Application form detected \u2014 <b>' + fieldCount + '</b> field' +[m
+         (fieldCount === 1 ? '' : 's') + ' ready to auto-fill</div>'[m
+[1mdiff --git a/ui/popup/guide-flow.js b/ui/popup/guide-flow.js[m
+[1mindex 2372c6d..6075713 100644[m
+[1m--- a/ui/popup/guide-flow.js[m
+[1m+++ b/ui/popup/guide-flow.js[m
+[36m@@ -210,7 +210,7 @@[m [masync function renderOverview(c, ctx) {[m
+       '<div class="empty" style="box-shadow:none;padding:10px 0">' +[m
+       '<span class="empty-emoji">\uD83D\uDD0D</span>' +[m
+       '<div class="empty-title">No job on this page yet</div>' +[m
+[31m-      '<div class="empty-sub">Browse to a job posting, or scan the page now.</div>' +[m
+[32m+[m[32m      '<div class="empty-sub">Browse to a job posting, or scan now. If local detection misses it, AI can inspect the page text using your configured endpoint.</div>' +[m
+       '<button class="btn btn-primary btn-sm" id="gf-analyze">Analyze this page</button>' +[m
+       '</div></div>';[m
+     const btn = c.querySelector('#gf-analyze');[m
+[36m@@ -219,7 +219,7 @@[m [masync function renderOverview(c, ctx) {[m
+       try {[m
+         const resp = await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });[m
+         if (resp && resp.type === 'JD_NONE') {[m
+[31m-          ctx.toast('No job description found on this page.', 'info');[m
+[32m+[m[32m          ctx.toast(resp.error || resp.aiError || 'No job description found on this page.', 'info', 6000);[m
+         }[m
+         await ctx.refreshTabContext();[m
+       } catch (err) {[m
+[36m@@ -247,7 +247,7 @@[m [masync function renderOverview(c, ctx) {[m
+     '      <div class="gf-jobtitle">' + e(title) + '</div>' +[m
+     '      <div class="gf-jobsub">' + e(company || '—') + (loc ? ' \u00B7 ' + e(loc) : '') + '</div>' +[m
+     '    </div>' +[m
+[31m-    '    <span class="gf-pill-onpage"><span class="gf-dot"></span>On this page</span>' +[m
+[32m+[m[32m    '    <span class="gf-pill-onpage"><span class="gf-dot"></span>' + (jd.detectedBy === 'ai' ? 'AI detected' : 'On this page') + '</span>' +[m
+     '  </div>' +[m
+     '</div>' +[m
+ [m
+[1mdiff --git a/ui/popup/popup.js b/ui/popup/popup.js[m
+[1mindex 92cf718..83e0dcc 100644[m
+[1m--- a/ui/popup/popup.js[m
+[1m+++ b/ui/popup/popup.js[m
+[36m@@ -12,6 +12,11 @@[m
+    VAULT_DELETE_CRED, GET_BACKUP, RESTORE_BACKUP, EXPORT_CSV, COMPANION_TEST[m
+ [m
+    Shapes used by this UI (the SW agent is being told to implement these):[m
+[32m+[m[32m     {type:"ANALYZE_PAGE_REQ"}                 -> {type:"JD_DETECTED", jd,[m
+[32m+[m[32m                                                  detectionMethod?} or[m
+[32m+[m[32m                                                  {type:"JD_NONE", aiError?,[m
+[32m+[m[32m                                                   error?}[m
+[32m+[m[32m        (local detection first; AI reads page text only after this user action)[m
+      {type:"IMPORT_RESUME_TEXT", text}        -> resp {ok, profile}   (heuristic[m
+         parse happens in core via SW; UI shows confirm before overwriting)[m
+      {type:"EXPORT_DOCX", sessionId?}         -> resp {ok}            (sessionId[m
+[1mdiff --git a/ui/popup/settings-tab.js b/ui/popup/settings-tab.js[m
+[1mindex d98315b..d0faa99 100644[m
+[1m--- a/ui/popup/settings-tab.js[m
+[1m+++ b/ui/popup/settings-tab.js[m
+[36m@@ -87,18 +87,19 @@[m [mexport function renderSettingsTab(container, ctx) {[m
+     '<div class="card">' +[m
+     '  <div class="card-head"><h2 class="card-title">AI backend</h2><span class="badge badge-gray">optional</span></div>' +[m
+     '  <div class="field"><label class="field-label">Endpoint (OpenAI-compatible)</label>' +[m
+[31m-    '  <input type="url" id="set-endpoint" value="' + e(saved.aiEndpoint) + '" placeholder="https://api.openai.com/v1"></div>' +[m
+[32m+[m[32m    '  <input type="url" id="set-endpoint" value="' + e(saved.aiEndpoint) + '" placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"></div>' +[m
+     '  <div class="field"><label class="field-label">API key</label>' +[m
+[31m-    '  <input type="password" id="set-key" value="' + e(saved.aiKey) + '" placeholder="sk-\u2026 (stored locally, never hardcoded)">' +[m
+[31m-    '  <div class="field-warning">\u26A0\uFE0F A default key was embedded at build time \u2014 replace or rotate it here if you share this build.</div></div>' +[m
+[32m+[m[32m    '  <input type="password" id="set-key" value="' + e(saved.aiKey) + '" placeholder="Required for remote endpoints; blank for local Ollama">' +[m
+[32m+[m[32m    '  <div class="hint">Stored locally and sent only to the configured endpoint. Keyless access is allowed for localhost.</div></div>' +[m
+     '  <div class="field"><label class="field-label">Model</label>' +[m
+     '  <input type="text" id="set-model" value="' + e(saved.aiModel) + '" placeholder="gpt-4o-mini"></div>' +[m
+     '  <div class="row">' +[m
+[32m+[m[32m    '    <button class="btn btn-outline btn-sm" id="set-local-ollama">Use local Ollama</button>' +[m
+     '    <button class="btn btn-outline btn-sm" id="set-test">Test connection</button>' +[m
+     '    <span id="set-test-status" class="tiny muted"></span>' +[m
+     '  </div>' +[m
+     '  <div class="ai-status-line" id="set-ai-status"></div>' +[m
+[31m-    '  <div class="hint">Leave empty to use the built-in local heuristic engine. On any AI error ApplyPilot falls back to heuristics automatically.</div>' +[m
+[32m+[m[32m    '  <div class="hint">For local AI, install Ollama, pull the selected model, choose Use local Ollama, then Test connection. AI job detection sends extracted page text only after you choose Analyze this page. With Ollama, requests stay on this device.</div>' +

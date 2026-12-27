@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ApplyPilot — AI Job Application Copilot",
-  "version": "3.1.0",
-  "description": "AI job-application copilot: tailor your resume to any job description, check your ATS score, auto-fill application forms (never submits for you) and export to PDF or Word.",
+  "version": "3.2.0",
+  "description": "AI job-application copilot connected to a local Flask + SQLite backend: reliable PDF/DOCX resume parsing, live Ollama status, tailoring, smart form memory, auto-fill, and Word export.",
   "minimum_chrome_version": "111",
 
   "icons": {
@@ -64,6 +64,12 @@
     {
       "matches": ["http://*/*", "https://*/*"],
       "js": ["content/field-overlay.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content/backend-bridge.js"],
       "run_at": "document_idle",
       "all_frames": true
     }
