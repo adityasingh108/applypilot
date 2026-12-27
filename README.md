@@ -213,7 +213,7 @@ action or recent job).
     tabs at once (title, company, apply link, scan, fit) into a review list,
     ready to send to the companion server in one batch.
 27. **Companion bridge** — optionally POST harvested jobs and submitted
-    applications to a tiny local **companion server** (see
+    applications to a tiny local **Flask backend** (see
     `applypilot-companion/companion.py`) that appends JSON lines you can
     script against. Off by default; no AI key or vault data ever leaves.
 
@@ -284,12 +284,20 @@ action or recent job).
 
 ## Local companion backend (optional)
 
-Run the Python helper from the sibling folder:
+Install the backend dependencies and run the Flask app from the sibling folder:
 
 ```
 cd applypilot-companion
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 python companion.py         # serves http://127.0.0.1:8765
 ```
+
+The Flask app factory is `create_app()` in `companion.py`, and the module-level
+`app` can also be served by a WSGI server. The included `app.run()` command is
+for local development only; keep the service bound to loopback and use a
+production WSGI server if exposing it beyond your machine.
 
 The **Check local backend** button in Settings checks `/api/health`.
 Pasted resume text and uploaded `.txt`, `.md`, `.docx`, or `.pdf` files can
