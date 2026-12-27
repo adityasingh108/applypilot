@@ -176,11 +176,12 @@ function normalizedTokens(text) {
  * an explicit user scan. Returned description text is checked against the
  * page before it can enter the existing tailoring flow.
  */
-export async function detectJobFromPage(settings, page) {
+export async function detectJobFromPage(settings, page, onProgress = () => {}) {
   if (!canUseAi(settings)) {
     const error = settings && settings.aiEndpoint
       ? 'Add an API key for the remote AI endpoint, or use a local Ollama endpoint.'
       : 'Configure an AI endpoint to use AI job detection.';
+    reportProgress(onProgress, 'failed', error);
     return { jd: null, error };
   }
 
@@ -191,14 +192,17 @@ export async function detectJobFromPage(settings, page) {
   ].filter(Boolean).join('\n');
   const sanitized = sanitizeJDForLLM(sourceText);
   if (sanitized.length < 250) {
-    return { jd: null, error: 'There is not enough readable page text to identify a job posting.' };
+    const error = 'There is not enough readable page text to identify a job posting.';
+    reportProgress(onProgress, 'failed', error);
+    return { jd: null, error };
   }
 
-  reportProgress(() => {}, 'detecting', 'AI is reading the extracted page text', 'detection');
+  reportProgress(onProgress, 'detecting', 'AI is reading the extracted page text');
   const response = await chatCompletion(settings, [
     { role: 'user', content: buildPageJobDetectionPrompt(sanitized) }
   ], { maxTokens: 1600 });
   if (!response.ok) {
+    reportProgress(onProgress, 'failed', `AI job detection failed: ${response.error}`);
     return { jd: null, error: `AI job detection failed: ${response.error}` };
   }
 
@@ -231,7 +235,7 @@ export async function detectJobFromPage(settings, page) {
 
   if (result?.isJobPosting !== true || !title || titleCoverage < 1 ||
       description.length < 250 || descriptionTokens.length < 40 || sourceCoverage < 0.9) {
-    reportProgress(() => {}, 'failed', 'AI could not verify a source-backed job description', 'detection');
+    reportProgress(onProgress, 'failed', 'AI could not verify a source-backed job description');
     return { jd: null, error: 'AI could not verify a source-backed job description on this page.' };
   }
 
@@ -239,10 +243,11 @@ export async function detectJobFromPage(settings, page) {
   try {
     url = new URL(String(page.url || '')).href;
   } catch (_e) {
+    reportProgress(onProgress, 'failed', 'Could not identify the current page URL.');
     return { jd: null, error: 'Could not identify the current page URL.' };
   }
 
-  reportProgress(() => {}, 'complete', 'AI found a job description', 'detection');
+  reportProgress(onProgress, 'complete', 'AI found a job description');
   return {
     jd: {
       title,
@@ -309,19 +314,11 @@ function localResult(profile, jdText, passes) {
   return { edits: tailorResume(profile, jdText).edits, passes, engine: 'local' };
 }
 
-function reportProgress(onProgress, stage, detail, task = 'tailor') {
+function reportProgress(onProgress, stage, detail) {
   try {
     onProgress(stage, detail);
   } catch (_e) {
     // Progress UI is advisory; it must not interrupt tailoring.
-  }
-  try {
-    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-      const pending = chrome.runtime.sendMessage({ type: 'AI_PROGRESS', task, stage, detail });
-      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-    }
-  } catch (_e) {
-    // The side panel may be closed while a task is running.
   }
 }
 

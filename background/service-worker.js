@@ -1024,7 +1024,9 @@ async function analyzeActiveTab() {
     return { type: 'JD_NONE', error: 'Could not read this page for AI detection.' };
   }
 
-  const aiResult = await detectJobFromPage(settings, page || {});
+  const aiResult = await detectJobFromPage(settings, page || {}, (stage, detail) => {
+    broadcastToPanel({ type: 'AI_PROGRESS', task: 'detection', stage, detail, tabId: tab.id });
+  });
   if (aiResult.jd) {
     await handleJdDetected(aiResult.jd, tab.id);
     return { type: 'JD_DETECTED', jd: aiResult.jd, detectionMethod: 'ai' };
@@ -1258,7 +1260,14 @@ async function handleMessage(msg, sender) {
       // v3: multi-pass LLM pipeline (extractor → rewriter → critic), each
       // pass falling back locally on failure — sanitizeJDForLLM protects
       // every JD that goes to the wire (see ./llm-pipeline.js).
-      const { edits, passes, engine } = await runTailorPipeline({ settings, profile, jdText });
+      const { edits, passes, engine } = await runTailorPipeline({
+        settings,
+        profile,
+        jdText,
+        onProgress: (stage, detail) => {
+          broadcastToPanel({ type: 'AI_PROGRESS', task: 'tailor', stage, detail });
+        }
+      });
 
       // v3.1 guided flow: "Max fit" OFF = light keyword alignment only
       // (add-keyword / summary edits); ON = deep bullet rewrites too.
