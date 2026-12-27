@@ -24,7 +24,17 @@ const PASS_STEPS = [
   { key: 'critic', label: 'Critic reviewing' },
 ];
 
+let activeProgressHandler = null;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('applypilot-ai-progress', (event) => {
+    const detail = event && event.detail;
+    if (detail && detail.task === 'tailor' && activeProgressHandler) activeProgressHandler(detail);
+  });
+}
+
 export function renderTailorTab(container, ctx) {
+  activeProgressHandler = null;
   const e = ctx.escapeHtml;
   const state = ctx.state;
   const quotaLimit = (state.settings && state.settings.quotaLimit) || 3;
@@ -121,7 +131,7 @@ export function renderTailorTab(container, ctx) {
     resultsHost.innerHTML =
       '<div class="card pass-card">' +
       '  <div class="card-head"><h2 class="card-title">Tailoring\u2026</h2>' +
-      '    <span class="tiny muted">multi-pass pipeline</span></div>' +
+      '    <span class="tiny muted">Waiting for the selected engine\u2026</span></div>' +
       '  <div class="pass-steps">' +
       PASS_STEPS.map(
         (s, i) =>
@@ -130,11 +140,24 @@ export function renderTailorTab(container, ctx) {
       ).join('') +
       '  </div>' +
       '</div>';
+    const host = resultsHost;
+    activeProgressHandler = (detail) => {
+      if (!host.isConnected) return;
+      const stageIndex = PASS_STEPS.findIndex((step) => step.key === detail.stage);
+      if (stageIndex >= 0) {
+        progressStep = stageIndex;
+        updateProgress();
+      }
+      const label = host.querySelector('.pass-card .card-head .tiny');
+      if (label && detail.detail) label.textContent = detail.detail;
+      if (detail.stage === 'complete' || detail.stage === 'fallback' || detail.stage === 'heuristic') {
+        host.querySelectorAll('[data-pass-step]').forEach((el) => el.classList.remove('active'));
+        if (detail.stage === 'complete') {
+          host.querySelectorAll('[data-pass-step]').forEach((el) => el.classList.add('done'));
+        }
+      }
+    };
     updateProgress();
-    progressTimer = setInterval(() => {
-      progressStep = Math.min(progressStep + 1, PASS_STEPS.length - 1);
-      updateProgress();
-    }, 1100);
   }
 
   function updateProgress() {
@@ -149,6 +172,7 @@ export function renderTailorTab(container, ctx) {
       clearInterval(progressTimer);
       progressTimer = null;
     }
+    activeProgressHandler = null;
   }
 
   /** Final pass report rendered above the results once the resp lands. */

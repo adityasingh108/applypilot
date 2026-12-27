@@ -16,6 +16,21 @@
  * Keys are stable storage ids for the qaBank entries.
  */
 export const KNOWN_QUESTIONS = {
+  github_profile: {
+    key: 'github_profile',
+    label: 'GitHub profile',
+    matchers: [/github.{0,20}(profile|url|link)|git hub/i]
+  },
+  linkedin_profile: {
+    key: 'linkedin_profile',
+    label: 'LinkedIn profile',
+    matchers: [/linkedin.{0,20}(profile|url|link)|linked in profile/i]
+  },
+  portfolio_url: {
+    key: 'portfolio_url',
+    label: 'Portfolio website',
+    matchers: [/portfolio.{0,20}(url|website|link)|personal website|website url/i]
+  },
   notice_period: {
     key: 'notice_period',
     label: 'Notice period',

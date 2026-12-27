@@ -26,7 +26,10 @@
    v3.1: Preferences gains the editable daily application goal (dailyGoal).
    ============================================================================ */
 
+import { chatCompletion, isLocalAiEndpoint } from '../../background/llm-pipeline.js';
+
 const DEFAULTS = {
+  aiProvider: '',
   aiEndpoint: '',
   aiKey: '',
   aiModel: '',
@@ -66,6 +69,14 @@ function providerLabel(endpoint) {
 export function renderSettingsTab(container, ctx) {
   const e = ctx.escapeHtml;
   const saved = { ...DEFAULTS, ...(ctx.state.settings || {}) };
+  if (!saved.aiProvider) {
+    if (isLocalAiEndpoint(saved.aiEndpoint) && !saved.aiKey) saved.aiProvider = 'ollama';
+    else if (saved.aiKey && /(^|\.)anthropic\.com$/i.test((() => {
+      try { return new URL(saved.aiEndpoint).hostname; } catch (_) { return ''; }
+    })())) saved.aiProvider = 'anthropic';
+    else if (saved.aiKey) saved.aiProvider = 'openai_compatible';
+  }
+  if (!saved.aiProvider) saved.aiProvider = 'heuristic';
   saved.dealbreakers = { ...DEFAULTS.dealbreakers, ...(saved.dealbreakers || {}) };
 
   /* ---------- local editable state for the v3 sections ---------- */
@@ -85,9 +96,16 @@ export function renderSettingsTab(container, ctx) {
 
     /* ---------- AI backend ---------- */
     '<div class="card">' +
-    '  <div class="card-head"><h2 class="card-title">AI backend</h2><span class="badge badge-gray">optional</span></div>' +
-    '  <div class="field"><label class="field-label">Endpoint (OpenAI-compatible)</label>' +
-    '  <input type="url" id="set-endpoint" value="' + e(saved.aiEndpoint) + '" placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"></div>' +
+    '  <div class="card-head"><h2 class="card-title">AI engine</h2><span class="badge badge-gray">choose one</span></div>' +
+    '  <div class="field"><label class="field-label">Mode</label>' +
+    '  <select id="set-provider">' +
+    '    <option value="heuristic"' + (saved.aiProvider === 'heuristic' ? ' selected' : '') + '>Normal engine (local heuristics)</option>' +
+    '    <option value="ollama"' + (saved.aiProvider === 'ollama' ? ' selected' : '') + '>Local Ollama</option>' +
+    '    <option value="openai_compatible"' + (saved.aiProvider === 'openai_compatible' ? ' selected' : '') + '>Remote OpenAI-compatible API</option>' +
+    '    <option value="anthropic"' + (saved.aiProvider === 'anthropic' ? ' selected' : '') + '>Anthropic API</option>' +
+    '  </select></div>' +
+    '  <div class="field"><label class="field-label">API endpoint</label>' +
+    '  <input type="url" id="set-endpoint" value="' + e(saved.aiEndpoint) + '" placeholder="Select a mode above"></div>' +
     '  <div class="field"><label class="field-label">API key</label>' +
     '  <input type="password" id="set-key" value="' + e(saved.aiKey) + '" placeholder="Required for remote endpoints; blank for local Ollama">' +
     '  <div class="hint">Stored locally and sent only to the configured endpoint. Keyless access is allowed for localhost.</div></div>' +
@@ -99,7 +117,11 @@ export function renderSettingsTab(container, ctx) {
     '    <span id="set-test-status" class="tiny muted"></span>' +
     '  </div>' +
     '  <div class="ai-status-line" id="set-ai-status"></div>' +
-    '  <div class="hint">For local AI, install Ollama, pull the selected model, choose Use local Ollama, then Test connection. AI job detection sends extracted page text only after you choose Analyze this page. With Ollama, requests stay on this device.</div>' +
+    '  <div class="row mt-8">' +
+    '    <button class="btn btn-outline btn-sm" id="set-backend-check">Check local backend</button>' +
+    '    <span id="set-backend-status" class="tiny muted">Not checked yet</span>' +
+    '  </div>' +
+    '  <div class="hint">Normal engine runs locally without an AI service. Ollama requests stay on this device. Remote OpenAI-compatible and Anthropic calls go directly from the extension to the provider; keys stay in Chrome storage. AI job detection sends extracted page text only after you choose Analyze this page.</div>' +
     '</div>' +
 
     /* ---------- Preferences ---------- */
@@ -261,8 +283,10 @@ export function renderSettingsTab(container, ctx) {
     const minYoe = numOrNull(container.querySelector('#set-db-minyoe').value);
     const maxYoe = numOrNull(container.querySelector('#set-db-maxyoe').value);
     const maxNoticeDays = numOrNull(container.querySelector('#set-db-notice').value);
+    const aiProvider = container.querySelector('#set-provider').value;
     return {
-      aiEndpoint: endpoint,
+      aiProvider,
+      aiEndpoint: aiProvider === 'heuristic' ? '' : endpoint,
       aiKey: container.querySelector('#set-key').value.trim(),
       aiModel: container.querySelector('#set-model').value.trim(),
       autoFillEnabled: container.querySelector('#set-autofill').checked,
@@ -297,7 +321,47 @@ export function renderSettingsTab(container, ctx) {
     })());
   });
 
+  container.querySelector('#set-provider').addEventListener('change', (ev) => {
+    if (ev.target.value === 'ollama') {
+      container.querySelector('#set-endpoint').value = 'http://localhost:11434/v1';
+      container.querySelector('#set-key').value = '';
+      container.querySelector('#set-model').value = 'llama3.1:latest';
+    } else if (ev.target.value === 'anthropic') {
+      container.querySelector('#set-endpoint').value = 'https://api.anthropic.com/v1';
+      container.querySelector('#set-model').value = 'claude-sonnet-4-20250514';
+    } else if (ev.target.value === 'openai_compatible') {
+      container.querySelector('#set-endpoint').value = 'https://api.openai.com/v1';
+      container.querySelector('#set-model').value = 'gpt-4o-mini';
+    }
+    aiTest = null;
+    renderAiStatus();
+  });
+
+  container.querySelector('#set-backend-check').addEventListener('click', (ev) => {
+    const status = container.querySelector('#set-backend-status');
+    ctx.setBusy(ev.currentTarget, (async () => {
+      status.className = 'tiny muted';
+      status.textContent = 'Checking localhost\u2026';
+      try {
+        const response = await fetch('http://127.0.0.1:8765/api/health', {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(3000)
+        });
+        const health = await response.json();
+        if (!response.ok || health.status !== 'ok') {
+          throw new Error(health.error || 'Backend is not ready.');
+        }
+        status.className = 'ok-text';
+        status.textContent = '\u2713 Local backend ready (resume parser, ' + Math.round(health.uptime_s || 0) + 's uptime).';
+      } catch (err) {
+        status.className = 'error-text';
+        status.textContent = '\u2717 Local backend unavailable: ' + err.message;
+      }
+    })());
+  });
+
   container.querySelector('#set-local-ollama').addEventListener('click', () => {
+    container.querySelector('#set-provider').value = 'ollama';
     container.querySelector('#set-endpoint').value = 'http://localhost:11434/v1';
     container.querySelector('#set-key').value = '';
     container.querySelector('#set-model').value = 'llama3.1:latest';
@@ -316,36 +380,48 @@ export function renderSettingsTab(container, ctx) {
       renderAiStatus();
       const startedAt = Date.now();
       try {
-        if (!settings.aiEndpoint) {
-          aiTest = { ok: false };
+        if (settings.aiProvider === 'heuristic') {
+          await ctx.sendMessage({ type: 'SAVE_SETTINGS', settings });
+          await ctx.refresh();
+          aiTest = { ok: true, label: 'Normal engine', model: 'Local heuristics', ms: 0 };
           renderAiStatus();
-          status.className = 'tiny muted';
-          status.textContent = 'No endpoint configured \u2014 local heuristic engine active.';
+          status.className = 'ok-text';
+          status.textContent = '\u2713 Normal local engine is ready.';
           return;
         }
-        // Save the endpoint settings first so the SW tests what is in the form.
+        if (!settings.aiEndpoint) throw new Error('Enter an endpoint for the selected AI mode.');
+        if (settings.aiProvider === 'ollama' && !isLocalAiEndpoint(settings.aiEndpoint)) {
+          throw new Error('Local Ollama must use localhost or 127.0.0.1.');
+        }
+        if (settings.aiProvider !== 'ollama' && !settings.aiKey) {
+          throw new Error('An API key is required for remote AI providers.');
+        }
         await ctx.sendMessage({ type: 'SAVE_SETTINGS', settings });
-        const resp = await ctx.sendMessage({ type: 'AI_TEST' }); // contract addition
         await ctx.refresh();
-        if (!resp || resp.ok === false) {
+        const result = await chatCompletion(settings, [
+          { role: 'user', content: 'Reply with exactly: ok' }
+        ], { maxTokens: 16 });
+        if (!result.ok) {
+          throw new Error(result.error || 'AI provider did not respond.');
+        }
+        if (!result.content || !result.content.trim()) {
           aiTest = { ok: false };
           renderAiStatus();
           status.className = 'error-text';
-          status.textContent = '\u2717 ' + ((resp && resp.message) || 'unreachable');
-          ctx.toast('AI test failed \u2014 falling back to the local engine.', 'error');
+          status.textContent = '\u2717 AI provider returned an empty response.';
+          ctx.toast('AI provider test failed.', 'error');
           return;
         }
-        const ms =
-          resp && Number.isFinite(resp.latencyMs) ? Math.round(resp.latencyMs) : Date.now() - startedAt;
+        const ms = Date.now() - startedAt;
         aiTest = {
           ok: true,
           label: providerLabel(settings.aiEndpoint),
-          model: (resp && resp.model) || settings.aiModel || '',
+          model: settings.aiModel || '',
           ms,
         };
         renderAiStatus();
         status.className = 'ok-text';
-        status.textContent = '\u2713 ' + ((resp && resp.message) || 'Connection OK.');
+        status.textContent = '\u2713 Provider responded.';
         ctx.toast('AI connection is working.', 'success');
       } catch (err) {
         aiTest = { ok: false };

@@ -250,25 +250,24 @@ action or recent job).
 
 ## AI backend
 
-- Tailoring defaults to **NVIDIA NIM**
-  (`https://integrate.api.nvidia.com/v1/chat/completions`) with the model
-  **`qwen/qwen4-35b-a3b`** (thinking mode disabled for clean JSON output).
-  The v3 pipeline runs up to four passes (extract / rewrite / ground /
-  critique) with a 30 s timeout per call; any failure falls back to the
-  **local heuristic engine**, which runs entirely on your machine.
+- **Choose an engine** in **Settings → AI engine**: the normal local
+  heuristic engine, local Ollama, an OpenAI-compatible API, or Anthropic.
+  The normal engine needs no key or server. AI-backed tailoring runs extract,
+  rewrite, and critique passes, then grounds the edits against your resume;
+  unusable AI output falls back to local heuristics. Requests to loopback
+  models can take up to 120 seconds.
 - **Bring your own key** — there is no embedded API key. Open **Settings →
-  AI backend**, paste your own key for the configured endpoint (NVIDIA NIM
-  or any OpenAI-compatible provider) and press **Test connection**. Until
-  you do, tailoring automatically uses the local heuristic engine, which
-  needs no key and runs entirely on your machine.
+  AI engine**, choose a remote provider, enter its endpoint, model, and key,
+  then use **Test connection**. OpenAI-compatible providers use the
+  `/chat/completions` protocol; Anthropic uses its Messages API. Keys remain
+  in `chrome.storage.local` and are sent directly from the extension to the
+  selected remote provider, never through the optional local companion.
 - **Run AI locally with Ollama** — install Ollama, then download a model if
   you do not already have one: `ollama pull llama3.1`. In
-  **Settings → AI backend**, choose **Use local
-  Ollama** and press **Test connection**. The preset uses
-  `http://localhost:11434/v1` and `llama3.1:latest`; no API key is needed for
-  loopback endpoints. Ollama serves the OpenAI-compatible response directly
-  to the extension, so no cloud AI service or separate ApplyPilot server is
-  involved. Keep Ollama running while using AI features.
+  **Settings → AI engine**, choose **Local Ollama** and press **Test
+  connection**. The preset uses `http://localhost:11434/v1` and
+  `llama3.1:latest`; no API key is needed. Keep Ollama running while using AI
+  features.
 - **AI job detection** — when local page detection misses, explicitly choose
   **Analyze this page**. ApplyPilot then sends the page title, heading and
   visible text to your configured endpoint. The model must return a job
@@ -283,20 +282,29 @@ action or recent job).
   before it reaches any LLM call, and the grounding pass drops edits that
   do not map to your real experience.
 
-## Companion server (optional)
+## Local companion backend (optional)
 
-Run the stdlib-only Python helper from the sibling folder:
+Run the Python helper from the sibling folder:
 
 ```
 cd applypilot-companion
-python3 companion.py        # serves http://127.0.0.1:8765
+python companion.py         # serves http://127.0.0.1:8765
 ```
 
-Then set **Settings → Companion URL** to `http://127.0.0.1:8765`. Harvested
-jobs (`POST /harvest`) and submitted applications (`POST /application`) are
-appended as pretty JSON lines to `harvest.jsonl` / `applications.jsonl`; a
-tiny status page is served at `/`. The bridge is fire-and-forget: if the
-server is down, nothing breaks and nothing is retried.
+The **Check local backend** button in Settings checks `/api/health`.
+Pasted resume text and uploaded `.txt`, `.md`, `.docx`, or `.pdf` files can
+be parsed locally through `/api/resume/parse`. PDF text-layer extraction
+requires the optional `pypdf` package (`python -m pip install pypdf`); scanned
+PDFs need OCR and will produce a warning. If the backend is offline or
+cannot parse a file, the extension falls back to its in-browser parser.
+
+Set **Settings → Companion URL** to `http://127.0.0.1:8765` to also enable the
+existing optional JSONL bridge: harvested jobs (`POST /harvest`) and submitted
+applications (`POST /application`) are appended to `harvest.jsonl` and
+`applications.jsonl`. The status page is served at `/`. The companion binds
+only to loopback. Profile, settings, API keys, and learned form answers remain
+in `chrome.storage.local`; the backend does not proxy AI requests or migrate
+the extension's full data store.
 
 ## Message architecture
 

@@ -32,9 +32,26 @@ export function isLocalAiEndpoint(endpoint) {
   }
 }
 
+export function configuredAiProvider(settings) {
+  if (settings && settings.aiProvider) return settings.aiProvider;
+  if (settings && settings.aiKey) {
+    try {
+      return /(^|\.)anthropic\.com$/i.test((new URL(settings.aiEndpoint)).hostname)
+        ? 'anthropic'
+        : 'openai_compatible';
+    } catch (_e) {
+      return 'openai_compatible';
+    }
+  }
+  return isLocalAiEndpoint(settings && settings.aiEndpoint) ? 'ollama' : 'heuristic';
+}
+
 function canUseAi(settings) {
-  return !!(settings && settings.aiEndpoint &&
-    (settings.aiKey || isLocalAiEndpoint(settings.aiEndpoint)));
+  const provider = configuredAiProvider(settings);
+  if (provider === 'heuristic') return false;
+  if (!settings || !settings.aiEndpoint) return false;
+  if (provider === 'ollama') return isLocalAiEndpoint(settings.aiEndpoint);
+  return !!settings.aiKey;
 }
 
 /**
@@ -55,30 +72,58 @@ export async function chatCompletion(settings, messages, {
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const startedAt = Date.now();
   try {
-    const headers = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json'
-    };
-    if (settings.aiKey) headers.Authorization = `Bearer ${settings.aiKey}`;
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
+    const provider = configuredAiProvider(settings);
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    let url;
+    let body;
+    if (provider === 'anthropic') {
+      url = /\/messages\/?$/.test(settings.aiEndpoint)
+        ? settings.aiEndpoint
+        : settings.aiEndpoint.replace(/\/$/, '') + (settings.aiEndpoint.endsWith('/v1') ? '/messages' : '/v1/messages');
+      headers['x-api-key'] = settings.aiKey;
+      headers['anthropic-version'] = '2023-06-01';
+      headers['anthropic-dangerous-direct-browser-access'] = 'true';
+      const system = messages
+        .filter((message) => message.role === 'system')
+        .map((message) => message.content)
+        .join('\n');
+      body = {
+        model: settings.aiModel,
+        messages: messages.filter((message) => message.role !== 'system'),
+        max_tokens: maxTokens
+      };
+      if (system) body.system = system;
+    } else {
+      url = /\/chat\/completions\/?$/.test(settings.aiEndpoint)
+        ? settings.aiEndpoint
+        : settings.aiEndpoint.replace(/\/$/, '') + '/chat/completions';
+      if (settings.aiKey) headers.Authorization = `Bearer ${settings.aiKey}`;
+      body = {
         model: settings.aiModel,
         messages,
         stream: false,
         temperature: 0.5,
-        max_tokens: maxTokens,
-        // qwen4: disable thinking mode so replies are clean JSON.
-        chat_template_kwargs: { enable_thinking: false }
-      }),
+        max_tokens: maxTokens
+      };
+      if (/qwen/i.test(settings.aiModel || '')) {
+        body.chat_template_kwargs = { enable_thinking: false };
+      }
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
       signal: controller.signal
     });
     if (!resp.ok) {
       return { ok: false, error: `HTTP ${resp.status}`, latencyMs: Date.now() - startedAt };
     }
     const data = await resp.json();
-    const content = data?.choices?.[0]?.message?.content; // standard OpenAI shape
+    const content = provider === 'anthropic'
+      ? (Array.isArray(data?.content)
+        ? data.content.filter((part) => part && part.type === 'text').map((part) => part.text || '').join('\n')
+        : '')
+      : data?.choices?.[0]?.message?.content;
     if (typeof content !== 'string') {
       return { ok: false, error: 'No message content in response', latencyMs: Date.now() - startedAt };
     }
@@ -149,6 +194,7 @@ export async function detectJobFromPage(settings, page) {
     return { jd: null, error: 'There is not enough readable page text to identify a job posting.' };
   }
 
+  reportProgress(() => {}, 'detecting', 'AI is reading the extracted page text', 'detection');
   const response = await chatCompletion(settings, [
     { role: 'user', content: buildPageJobDetectionPrompt(sanitized) }
   ], { maxTokens: 1600 });
@@ -185,6 +231,7 @@ export async function detectJobFromPage(settings, page) {
 
   if (result?.isJobPosting !== true || !title || titleCoverage < 1 ||
       description.length < 250 || descriptionTokens.length < 40 || sourceCoverage < 0.9) {
+    reportProgress(() => {}, 'failed', 'AI could not verify a source-backed job description', 'detection');
     return { jd: null, error: 'AI could not verify a source-backed job description on this page.' };
   }
 
@@ -195,6 +242,7 @@ export async function detectJobFromPage(settings, page) {
     return { jd: null, error: 'Could not identify the current page URL.' };
   }
 
+  reportProgress(() => {}, 'complete', 'AI found a job description', 'detection');
   return {
     jd: {
       title,
@@ -261,14 +309,31 @@ function localResult(profile, jdText, passes) {
   return { edits: tailorResume(profile, jdText).edits, passes, engine: 'local' };
 }
 
+function reportProgress(onProgress, stage, detail, task = 'tailor') {
+  try {
+    onProgress(stage, detail);
+  } catch (_e) {
+    // Progress UI is advisory; it must not interrupt tailoring.
+  }
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      const pending = chrome.runtime.sendMessage({ type: 'AI_PROGRESS', task, stage, detail });
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    }
+  } catch (_e) {
+    // The side panel may be closed while a task is running.
+  }
+}
+
 /**
  * Run the 3-pass pipeline. Returns {edits, passes:{extractor,rewriter,critic},
  * engine:"llm"|"local"}. `passes` flags reflect what actually succeeded; the
  * caller adds grounding (sources + needsVerification) afterwards.
  */
-export async function runTailorPipeline({ settings, profile, jdText }) {
+export async function runTailorPipeline({ settings, profile, jdText, onProgress = () => {} }) {
   const passes = { extractor: false, rewriter: false, critic: false };
   if (!canUseAi(settings)) {
+    reportProgress(onProgress, 'heuristic', 'Using normal local engine');
     return localResult(profile, jdText, passes);
   }
 
@@ -284,6 +349,7 @@ export async function runTailorPipeline({ settings, profile, jdText }) {
   // ---- Pass 1: extractor -------------------------------------------------
   let extraction = null;
   try {
+    reportProgress(onProgress, 'extractor', 'Extracting job requirements');
     // buildExtractorPrompt already prepends INJECTION_HEADER and wraps the
     // JD in <jd>…</jd> (see core/llm-prompts.js).
     const p1 = await chatCompletion(settings, [
@@ -302,6 +368,7 @@ export async function runTailorPipeline({ settings, profile, jdText }) {
   // ---- Pass 2: rewriter (grounded in the real resume JSON) ----------------
   let edits = null;
   try {
+    reportProgress(onProgress, 'rewriter', 'Matching requirements to resume evidence');
     const p2 = await chatCompletion(settings, [
       { role: 'user', content: buildRewriterPrompt(JSON.stringify(profile), sanitized, JSON.stringify(extraction)) }
     ]);
@@ -314,11 +381,13 @@ export async function runTailorPipeline({ settings, profile, jdText }) {
   if (edits && edits.length) {
     passes.rewriter = true;
   } else {
+    reportProgress(onProgress, 'fallback', 'AI rewrite unavailable; using the local engine');
     return localResult(profile, jdText, passes); // P2 failed → local engine
   }
 
   // ---- Pass 3: critic (annotation only, never rewrites) --------------------
   try {
+    reportProgress(onProgress, 'critic', 'Reviewing proposed edits');
     const p3 = await chatCompletion(settings, [
       { role: 'user', content: buildCriticPrompt(JSON.stringify({ edits })) }
     ]);
@@ -336,5 +405,6 @@ export async function runTailorPipeline({ settings, profile, jdText }) {
     // P3 failed → skip the critic; edits are returned un-annotated.
   }
 
+  reportProgress(onProgress, 'complete', 'AI tailoring complete');
   return { edits, passes, engine: passes.rewriter ? 'llm' : 'local' };
 }

@@ -34,6 +34,7 @@ const G = {
   variants: [],
   variantId: null,
   maxFit: false,          // light keyword alignment vs deep bullet tailoring
+  aiProgressDetail: '',
   tailor: null,           // TAILOR response {sessionId, edits, tailoredResume, ...}
   fitAfter: null,
   checked: {},            // editId -> keep? (default true)
@@ -212,20 +213,27 @@ async function renderOverview(c, ctx) {
       '<div class="empty-title">No job on this page yet</div>' +
       '<div class="empty-sub">Browse to a job posting, or scan now. If local detection misses it, AI can inspect the page text using your configured endpoint.</div>' +
       '<button class="btn btn-primary btn-sm" id="gf-analyze">Analyze this page</button>' +
+      '<div class="tiny muted mt-4" id="gf-detect-status" role="status" aria-live="polite"></div>' +
       '</div></div>';
     const btn = c.querySelector('#gf-analyze');
     if (btn) btn.addEventListener('click', async () => {
       btn.disabled = true;
+      const status = c.querySelector('#gf-detect-status');
+      if (status) status.textContent = 'Scanning page text\u2026';
       try {
         const resp = await ctx.sendMessage({ type: 'ANALYZE_PAGE_REQ' });
         if (resp && resp.type === 'JD_NONE') {
+          if (status) status.textContent = resp.error || resp.aiError || 'No job description found on this page.';
           ctx.toast(resp.error || resp.aiError || 'No job description found on this page.', 'info', 6000);
+        } else if (status) {
+          status.textContent = 'Job details found.';
         }
         await ctx.refreshTabContext();
       } catch (err) {
+        if (status) status.textContent = err.message || 'Could not analyze this page.';
         ctx.toast(err.message || 'Could not analyze this page.', 'error');
       }
-      btn.disabled = false;
+      if (btn.isConnected) btn.disabled = false;
     });
     return;
   }
@@ -369,6 +377,7 @@ async function startTailoring(ctx) {
   G.cancelled = false;
   G.checked = {};
   G.fitAfter = null;
+  G.aiProgressDetail = '';
   G.jobTitleAtStart = G.job.jd.title || '';
   setPhase('tailoring');
 
@@ -438,6 +447,10 @@ function renderTailoring(c, ctx) {
   const statusEl = c.querySelector('#gf-status');
   const show = () => {
     if (!statusEl.isConnected) { stopTimers(); return; } // view unmounted
+    if (G.aiProgressDetail) {
+      statusEl.textContent = G.aiProgressDetail + (G.maxFit ? ' · Max fit' : '');
+      return;
+    }
     idx = idx % CAROUSEL.length;
     statusEl.innerHTML = e(CAROUSEL[idx]) + (G.maxFit ? ' <span class="badge badge-blue">Max fit</span>' : '');
     idx += 1;
@@ -1078,6 +1091,20 @@ export function handleGuideBroadcast(msg, sender) {
     case 'AUTOFILL_DONE':
     case 'AUTOFILL_BLOCKED': {
       if (G.phase === 'autofill' || G.phase === 'ready') refreshFields(ctx);
+      break;
+    }
+    case 'AI_PROGRESS': {
+      if (msg.task === 'detection' && G.phase === 'overview') {
+        const status = G.container && G.container.querySelector('#gf-detect-status');
+        if (status && msg.detail) status.textContent = msg.detail;
+        return;
+      }
+      if (msg.task !== 'tailor' || G.phase !== 'tailoring') return;
+      G.aiProgressDetail = msg.detail || '';
+      const status = G.container && G.container.querySelector('#gf-status');
+      if (status && msg.detail) {
+        status.textContent = msg.detail + (G.maxFit ? ' · Max fit' : '');
+      }
       break;
     }
     default:

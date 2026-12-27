@@ -169,8 +169,8 @@ export function renderResumeTab(container, ctx) {
     } else if (mode === 'file') {
       panel.innerHTML =
         '<input type="file" id="import-file" accept=".pdf,.docx,.txt,.md,.json">' +
-        '<div class="hint">.pdf / .docx / .txt / .md / .json \u2014 parsed locally in this panel by core/file-import.js.</div>' +
-        '<div class="hint">File never leaves your browser \u2014 it is read locally with FileReader.</div>';
+        '<div class="hint">When the local backend is running, it extracts .docx and .pdf text and parses the resume. Otherwise, the built-in in-browser parser is used.</div>' +
+        '<div class="hint">The file is sent only to the local ApplyPilot backend for parsing; it is not uploaded to an AI provider.</div>';
       panel.querySelector('#import-file').addEventListener('change', (ev) => importFromFile(ev.target.files && ev.target.files[0]));
     } else {
       panel.innerHTML =
@@ -206,16 +206,74 @@ export function renderResumeTab(container, ctx) {
     const btn = panel.querySelector('#import-text-btn');
     await ctx.setBusy(btn, (async () => {
       try {
-        const resp = await ctx.sendMessage({ type: 'IMPORT_RESUME_TEXT', text: t }); // contract addition
+        const parsedByBackend = await parseWithLocalBackend({ text: t });
+        const resp = parsedByBackend
+          ? { profile: mergeParsedProfile(parsedByBackend.profile, ctx.state.profile), parser: 'backend', warnings: parsedByBackend.warnings || [] }
+          : await ctx.sendMessage({ type: 'IMPORT_RESUME_TEXT', text: t });
         if (!resp || !resp.profile) throw new Error('The parser returned no profile.');
+        if (parsedByBackend) {
+          await ctx.sendMessage({ type: 'SAVE_PROFILE', profile: resp.profile });
+        }
         draft = resp.profile;
         await ctx.refresh();
         renderEditor();
-        ctx.toast('Resume text imported \u2014 review the sections below.', 'success');
+        ctx.toast('Resume text imported with the ' + (resp.parser === 'backend' ? 'local backend' : 'local parser') + ' \u2014 review the sections below.', 'success');
       } catch (err) {
         ctx.toast('Import failed: ' + err.message, 'error');
       }
     })());
+  }
+
+  async function parseWithLocalBackend(payload) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch('http://127.0.0.1:8765/api/resume/parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Local resume parser failed.');
+      if (!result.profile) throw new Error('Local resume parser returned no profile.');
+      return result;
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err instanceof TypeError)) return null;
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function mergeParsedProfile(parsed, existing) {
+    if (!existing) return parsed;
+    return {
+      ...parsed,
+      basics: {
+        ...parsed.basics,
+        name: parsed.basics.name || existing.basics.name,
+        email: parsed.basics.email || existing.basics.email,
+        phone: parsed.basics.phone || existing.basics.phone,
+        location: parsed.basics.location || existing.basics.location,
+        links: parsed.basics.links.length ? parsed.basics.links : existing.basics.links
+      },
+      summary: parsed.summary || existing.summary,
+      skills: Array.from(new Set([...(existing.skills || []), ...(parsed.skills || [])])),
+      experience: parsed.experience.length ? parsed.experience : existing.experience,
+      education: parsed.education.length ? parsed.education : existing.education,
+      projects: parsed.projects.length ? parsed.projects : existing.projects,
+      certifications: parsed.certifications.length ? parsed.certifications : existing.certifications
+    };
+  }
+
+  function bytesToBase64(bytes) {
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
   }
 
   function importFromFile(file) {
@@ -248,12 +306,25 @@ export function renderResumeTab(container, ctx) {
    *  directly in the panel (v3). Falls back to the IMPORT_RESUME_TEXT message
    *  path for text files if the core module is unavailable in this build. */
   async function importParsedFile(file, uint8) {
+    try {
+      const parsedByBackend = await parseWithLocalBackend({
+        filename: file.name,
+        contentBase64: bytesToBase64(uint8)
+      });
+      if (parsedByBackend) {
+        confirmParsedFile(file, parsedByBackend);
+        return;
+      }
+    } catch (_) {
+      // Keep the existing browser parser as the offline and format fallback.
+    }
     let mod = null;
     try {
       mod = await import('../../core/file-import.js');
     } catch (_) {
       mod = null;
     }
+
     if (mod && typeof mod.parseResumeFile === 'function') {
       try {
         const result = mod.parseResumeFile(uint8, file.name);

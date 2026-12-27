@@ -804,6 +804,7 @@
       }
 
       // --- dictionary fill (profile-derived, never invented) ---
+      const qaEntry = qaMatch(hint, state.qaBank);
       if (def) {
         const value = def.value(state.profile, state.jobContext);
         if (value) {
@@ -821,6 +822,16 @@
           }
           continue;
         }
+        if (qaEntry && qaEntry.answer && setValue(el, qaEntry.answer)) {
+          filledValues.set(el, String(qaEntry.answer));
+          state.filled.push(qaEntry.label || qaEntry.key || 'qa');
+          filledThisPage += 1;
+          if (shadow) state.shadowFilled += 1;
+          overlay.log(`${prefix}Filling: ${qaEntry.label || qaEntry.key} → from Q&A Brain`, 'ok');
+          state.step += 1;
+          sendProgress(qaEntry.label || qaEntry.key || 'Q&A Brain');
+          continue;
+        }
         state.skipped += 1;
         overlay.log(`Skipped: ${def.key} not in your profile (needs your answer)`, 'skip');
         highlight(el);
@@ -828,7 +839,6 @@
       }
 
       // --- v3: Q&A bank for open text fields (notice, CTC, relocation…) ---
-      const qaEntry = qaMatch(hint, state.qaBank);
       if (qaEntry && qaEntry.answer) {
         if (setValue(el, qaEntry.answer)) {
           filledValues.set(el, String(qaEntry.answer));

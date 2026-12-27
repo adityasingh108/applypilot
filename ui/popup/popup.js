@@ -574,12 +574,15 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
       if (msg && typeof msg === 'object' &&
           (msg.type === 'GUIDE_FIELDS_UPDATED' || msg.type === 'GUIDE_SUBMIT_CLICKED' ||
            msg.type === 'GUIDE_APPLIED' || msg.type === 'AUTOFILL_DONE' ||
-           msg.type === 'AUTOFILL_BLOCKED')) {
+           msg.type === 'AUTOFILL_BLOCKED' || msg.type === 'AI_PROGRESS')) {
         handleGuideBroadcast(msg, sender);
       }
     } catch (_) { /* guide flow must never break the panel */ }
     if (!msg || typeof msg !== 'object' || (sender && sender.tab)) return;
     switch (msg.type) {
+      case 'AI_PROGRESS':
+        window.dispatchEvent(new CustomEvent('applypilot-ai-progress', { detail: msg }));
+        break;
       case 'AUTOFILL_PROGRESS':
         toast('Auto-fill ' + msg.step + '/' + msg.total + ': ' + (msg.detail || ''), 'info', 1600);
         break;
